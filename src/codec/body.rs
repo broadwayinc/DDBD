@@ -36,6 +36,10 @@ pub struct Source {
     pub prevent_multiple_referencing: bool,
     #[serde(default)]
     pub can_remove_referencing_records: bool,
+    /// The uploader may change the data, tags and index of other users' records that reference this one, or
+    /// unlink them. Set when the record is created; only the admin turns it on later.
+    #[serde(default)]
+    pub can_modify_referencing_records: bool,
     #[serde(default)]
     pub only_granted_can_reference: bool,
     #[serde(default)]
@@ -80,6 +84,10 @@ pub struct Meta {
     pub referenced_count_indexed: u64,
     pub ip: String,
     pub notification: Option<Notification>,
+    /// Who last changed the record when that was not its uploader: the referenced record's uploader (their user
+    /// id, under can_modify_referencing_records) or "admin". Cleared when the uploader saves the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
 }
 
 impl Meta {

@@ -350,6 +350,12 @@ reference, no unique id, not an update) are saved together, up to 1,000 per writ
 **Writes.**
 - A user can post at levels up to their own, or at `**`.
 - Only the uploader can update a record. The admin can update any record.
+- The uploader of record A, when A has `source.can_modify_referencing_records`, may update another user's record B
+  that references A: `data`, `tags`, `index`, and `reference: null` (unlink). Every other field must equal the stored
+  value (`referencing_edit_refusal` names the first that differs). Not when B is `**`, read-only, or above the
+  editor's level. B keeps `user_id`, `ip` and `agent`; `updated_by` is set to the editor (`Meta.updated_by`; `"admin"`
+  for the admin, cleared when the uploader saves). A is read under the update lock, which holds A's id too.
+  The setting is turned on at creation only; on an existing record only the admin may turn it on.
 - `readonly` records can be changed only by the admin.
 - Moving a record into or out of `**` is uploader-only.
 
@@ -358,7 +364,7 @@ reference, no unique id, not an update) are saved together, up to 1,000 per writ
 
 **References.** A record decides who may point to it (`source`): `referencing_limit`,
 `prevent_multiple_referencing`, `only_granted_can_reference`, `allow_granted_to_grant_others`,
-`can_remove_referencing_records`, and `referencing_index_restrictions` (the referencing record's index with
+`can_remove_referencing_records`, `can_modify_referencing_records`, and `referencing_index_restrictions` (the referencing record's index with
 that name must meet the condition). A user must be able to read a record to reference it.
 
 **Subscription collections** need an active, unblocked subscription to the uploader.

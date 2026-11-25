@@ -264,6 +264,15 @@ pub fn get_feed(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
         if !row.direct && !is_active_subscriber(db, &row.uploader, &c.user_id)? {
             continue;
         }
+        // A reference row stays only while the record still points to a record the caller uploaded: once it is
+        // unlinked or re-pointed (by its uploader, or by the caller under can_modify_referencing_records), it
+        // shows only as a subscription row would.
+        if row.direct
+            && !references_own_record(db, &m, &c.user_id)?
+            && !(m.sub.upload_to_feed && is_active_subscriber(db, &m.user_id, &c.user_id)?)
+        {
+            continue;
+        }
         if m.level_num().map(|l| l > max_level).unwrap_or(true) && m.user_id != c.user_id {
             if !(m.is_private() && can_read(db, c, &id, &m, None)?) {
                 continue;
@@ -290,4 +299,10 @@ pub fn get_feed(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
         b.commit()?;
     }
     Ok(page(list, last, end))
+}
+
+/// Whether `m` references a record `user` uploaded.
+fn references_own_record(db: &Db, m: &crate::codec::body::Meta, user: &str) -> ApiResult<bool> {
+    let Some(t) = &m.reference else { return Ok(false) };
+    Ok(db.load_meta(t)?.map(|tm| tm.user_id == user).unwrap_or(false))
 }

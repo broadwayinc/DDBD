@@ -794,7 +794,7 @@ async function openRecord(id, onChange) {
   const src = r.source || {};
   const srcOn = [];
   if (src.referencing_limit !== null && src.referencing_limit !== undefined) srcOn.push(`referencing_limit ${src.referencing_limit}`);
-  for (const k of ["prevent_multiple_referencing", "can_remove_referencing_records", "only_granted_can_reference", "allow_granted_to_grant_others"]) if (src[k]) srcOn.push(k);
+  for (const k of ["prevent_multiple_referencing", "can_remove_referencing_records", "can_modify_referencing_records", "only_granted_can_reference", "allow_granted_to_grant_others"]) if (src[k]) srcOn.push(k);
   const grants = h("span", { class: "bq-form-value muted", text: "Loading..." });
   admin("record_grants", { record_id: id })
     .then((g) => {
@@ -828,7 +828,7 @@ async function openRecord(id, onChange) {
       h(
         "div",
         { class: "bq-adv-form" },
-        section("Record", row("Record ID", val(id)), row("Collection", val(r.collection.name)), row("Access level", h("span", { class: "bq-form-value" }, levelBadge(r.collection.access_level))), row("Owner", val(`${userName(r.user_id)} (${r.user_id})`)), r.agent ? row("Agent key", val(typeof r.agent === "string" ? r.agent : `${r.agent.name} (${r.agent.key_id})`)) : null, r.unique_id ? row("Unique ID", val(r.unique_id)) : null, row("Reference", r.reference ? h("span", { class: "bq-form-value" }, h("button", { class: "bq-cta-link", type: "button", text: r.reference, onclick: () => openRecord(r.reference, onChange) })) : val("None")), row("Referenced by", val(`${fmtNum(r.referenced_count)} records`)), row("Read-only", val(r.readonly ? "Yes" : "No")), row("Uploaded", val(fmtTime(r.uploaded))), row("Updated", val(fmtTime(r.updated))), r.ip ? row("Written from", val(r.ip)) : null),
+        section("Record", row("Record ID", val(id)), row("Collection", val(r.collection.name)), row("Access level", h("span", { class: "bq-form-value" }, levelBadge(r.collection.access_level))), row("Owner", val(`${userName(r.user_id)} (${r.user_id})`)), r.agent ? row("Agent key", val(typeof r.agent === "string" ? r.agent : `${r.agent.name} (${r.agent.key_id})`)) : null, r.unique_id ? row("Unique ID", val(r.unique_id)) : null, row("Reference", r.reference ? h("span", { class: "bq-form-value" }, h("button", { class: "bq-cta-link", type: "button", text: r.reference, onclick: () => openRecord(r.reference, onChange) })) : val("None")), row("Referenced by", val(`${fmtNum(r.referenced_count)} records`)), row("Read-only", val(r.readonly ? "Yes" : "No")), row("Uploaded", val(fmtTime(r.uploaded))), row("Updated", val(fmtTime(r.updated))), r.updated_by ? row("Updated by", val(r.updated_by === "admin" ? "admin" : `${userName(r.updated_by)} (${r.updated_by})`)) : null, r.ip ? row("Written from", val(r.ip)) : null),
         divider(),
         section("Indexes", r.index && r.index.length ? row(`${r.index.length} index${r.index.length === 1 ? "" : "es"}`, h("span", { class: "bq-form-value" }, indexChips(r.index))) : row("Indexes", val("None"))),
         divider(),
@@ -905,7 +905,7 @@ function editRecord(rec, onChange) {
   syncNotify();
   const src = r.source || {};
   const limit = advInput({ type: "number", min: "0", value: src.referencing_limit ?? "", placeholder: "unlimited (0 = no one may point here)" });
-  const srcChecks = [["prevent_multiple_referencing", "One referencing record per user"], ["can_remove_referencing_records", "Deleting it deletes records that point to it"], ["only_granted_can_reference", "Only granted users may point to it"], ["allow_granted_to_grant_others", "Granted users may grant others"]].map(([k, label]) => [k, check(label, !!src[k])]);
+  const srcChecks = [["prevent_multiple_referencing", "One referencing record per user"], ["can_remove_referencing_records", "Deleting it deletes records that point to it"], ["can_modify_referencing_records", "Its uploader may edit records that point to it"], ["only_granted_can_reference", "Only granted users may point to it"], ["allow_granted_to_grant_others", "Granted users may grant others"]].map(([k, label]) => [k, check(label, !!src[k])]);
   const restr = jsonArea(pretty(src.referencing_index_restrictions || []), 4, '[{"name": "rating", "value": 1, "range": 5}]');
   const data = jsonArea(r.data === undefined ? "null" : pretty(r.data), 10);
   const preview = h("div");

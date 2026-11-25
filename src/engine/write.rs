@@ -57,6 +57,7 @@ pub struct Imported {
     pub uploaded: u64,
     pub updated: u64,
     pub ip: String,
+    pub updated_by: Option<String>,
 }
 
 /// A key named record_id holds a record id: the record, if it exists.
@@ -269,7 +270,15 @@ fn apply_source(src: &mut Source, o: &Map<String, Value>) -> ApiResult<()> {
     only_keys(
         o,
         "source",
-        &["referencing_limit", "prevent_multiple_referencing", "can_remove_referencing_records", "only_granted_can_reference", "allow_granted_to_grant_others", "referencing_index_restrictions"],
+        &[
+            "referencing_limit",
+            "prevent_multiple_referencing",
+            "can_remove_referencing_records",
+            "can_modify_referencing_records",
+            "only_granted_can_reference",
+            "allow_granted_to_grant_others",
+            "referencing_index_restrictions",
+        ],
     )?;
     if o.contains_key("referencing_limit") {
         src.referencing_limit = opt_u64(o, "referencing_limit")?;
@@ -277,6 +286,7 @@ fn apply_source(src: &mut Source, o: &Map<String, Value>) -> ApiResult<()> {
     for (k, f) in [
         ("prevent_multiple_referencing", &mut src.prevent_multiple_referencing as &mut bool),
         ("can_remove_referencing_records", &mut src.can_remove_referencing_records),
+        ("can_modify_referencing_records", &mut src.can_modify_referencing_records),
         ("only_granted_can_reference", &mut src.only_granted_can_reference),
         ("allow_granted_to_grant_others", &mut src.allow_granted_to_grant_others),
     ] {
@@ -493,6 +503,7 @@ fn prepare_new(db: &Db, c: &Caller, e: Edit, ip: &str, imp: Option<&Imported>) -
         referenced_count_indexed: 0,
         ip: ip.to_string(),
         notification: e.notification.clone(),
+        updated_by: imp.and_then(|i| i.updated_by.clone()),
     };
     let data = e.data.unwrap_or_else(|| b"null".to_vec());
     Ok(NewRecord { id, m, data, reference, now })
@@ -617,7 +628,10 @@ fn update(db: &Db, c: &Caller, id: &str, e: Edit, ip: &str) -> ApiResult<Value> 
         &new_u,
     ]);
     let (old, old_data) = db.load_record(id)?.ok_or_else(|| ApiError::not_found(format!("Record {id} does not exist.")))?;
-    if !c.admin && old.user_id != c.user_id {
+    // The uploader of the record this one references, when that record has can_modify_referencing_records.
+    // Decided before the read-only check, so a caller without any right learns nothing about the record.
+    let by_target = !c.admin && old.user_id != c.user_id && referenced_owner_right(db, c, &old)?;
+    if !c.admin && old.user_id != c.user_id && !by_target {
         return Err(ApiError::denied(format!("Only the uploader of record {id} can change it.")));
     }
     if old.readonly && !c.admin {
@@ -627,6 +641,22 @@ fn update(db: &Db, c: &Caller, id: &str, e: Edit, ip: &str) -> ApiResult<Value> 
     // a key that cannot read private records cannot change them either, nor move them out of private
     if old.is_private() && !c.private_ok() {
         return Err(ApiError::denied("This agent key cannot use private (**) records."));
+    }
+    if by_target {
+        if old.is_private() {
+            return Err(ApiError::denied(format!(
+                "Record {id} is private (**); the uploader of the record it references cannot change a private record."
+            )));
+        }
+        // the right is to edit, not to reach above one's own level
+        if old.level_num().map(|l| l > c.eff_level()).unwrap_or(true) {
+            return Err(ApiError::denied(format!(
+                "You can change records at access levels up to {:02}; record {id} is at {}.",
+                c.eff_level(),
+                old.level
+            )));
+        }
+        referencing_edit_refusal(&old, &e, new_ref_raw.as_deref())?;
     }
     let mut m = old.clone();
     if let Some(cn) = &e.collection {
@@ -669,12 +699,23 @@ fn update(db: &Db, c: &Caller, id: &str, e: Edit, ip: &str) -> ApiResult<Value> 
     if e.notification.is_some() {
         m.notification = e.notification.clone();
     }
+    if source_turns_on_modify(&old.source, &m.source) && !c.admin {
+        return Err(ApiError::invalid(
+            "source.can_modify_referencing_records can only be turned on when the record is created. Only the admin can turn it on for an existing record.",
+        ));
+    }
     m.updated = super::now().max(old.updated + 1);
-    m.ip = ip.to_string();
-    if let Some(a) = &c.agent {
-        m.agent = Some(agent_tag(a));
-    } else if !c.admin {
-        m.agent = None;
+    if by_target {
+        // the record stays its uploader's: their address and agent key stay, the editor is named
+        m.updated_by = Some(c.user_id.clone());
+    } else {
+        m.ip = ip.to_string();
+        if let Some(a) = &c.agent {
+            m.agent = Some(agent_tag(a));
+        } else if !c.admin {
+            m.agent = None;
+        }
+        m.updated_by = if old.user_id == c.user_id { None } else { Some("admin".to_string()) };
     }
     let data = e.data.clone().unwrap_or(old_data.clone());
 
@@ -733,6 +774,76 @@ fn update(db: &Db, c: &Caller, id: &str, e: Edit, ip: &str) -> ApiResult<Value> 
     b.commit()?;
     db.wake_worker();
     Ok(super::json::record_json(id, &m, &data))
+}
+
+fn source_turns_on_modify(old: &Source, new: &Source) -> bool {
+    !old.can_modify_referencing_records && new.can_modify_referencing_records
+}
+
+/// Whether the caller uploaded the record `rec` references, and that record lets its uploader modify the records
+/// that reference it (`source.can_modify_referencing_records`). The referenced record is read under the update's
+/// lock, which also holds its id, so the setting is the one in force now.
+fn referenced_owner_right(db: &Db, c: &Caller, rec: &Meta) -> ApiResult<bool> {
+    let Some(t) = &rec.reference else { return Ok(false) };
+    Ok(db.load_meta(t)?.map(|tm| tm.user_id == c.user_id && tm.source.can_modify_referencing_records).unwrap_or(false))
+}
+
+/// The referenced record's uploader may change `data`, `tags` and `index`, and unlink the record
+/// (`reference: null`). Everything else must stay as stored; a value sent again unchanged passes. Names the first
+/// field that differs.
+fn referencing_edit_refusal(old: &Meta, e: &Edit, new_ref: Option<&str>) -> ApiResult<()> {
+    let mut differs: Option<String> = None;
+    let mut note = |f: &str| {
+        if differs.is_none() {
+            differs = Some(f.to_string());
+        }
+    };
+    if e.collection.as_ref().is_some_and(|c| c != &old.collection) {
+        note("collection.name");
+    }
+    if e.level.as_ref().is_some_and(|l| l != &old.level) {
+        note("collection.access_level");
+    }
+    if e.sub.as_ref().is_some_and(|s| s != &old.sub) {
+        note("collection.subscription");
+    }
+    if e.readonly.is_some_and(|r| r != old.readonly) {
+        note("readonly");
+    }
+    if e.unique_id.as_ref().is_some_and(|u| u != &old.unique_id) {
+        note("unique_id");
+    }
+    if let Some(Some(_)) = &e.reference {
+        if new_ref != old.reference.as_deref() {
+            note("reference");
+        }
+    }
+    if e.source_reset && old.source != Source::default() {
+        note("source");
+    }
+    if let Some(o) = &e.source {
+        let mut keys: Vec<&String> = o.keys().collect();
+        keys.sort();
+        for k in keys {
+            let mut one = Map::new();
+            one.insert(k.clone(), o[k].clone());
+            let mut s = old.source.clone();
+            apply_source(&mut s, &one)?;
+            if s != old.source {
+                note(&format!("source.{k}"));
+                break;
+            }
+        }
+    }
+    if e.notification.as_ref().is_some_and(|n| Some(n) != old.notification.as_ref()) {
+        note("notification");
+    }
+    match differs {
+        None => Ok(()),
+        Some(f) => Err(ApiError::invalid(format!(
+            "The uploader of the referenced record can only change the data, tags and index of a record that references theirs, or unlink it ({f} differs)."
+        ))),
+    }
 }
 
 fn diff_events(id: &str, old: &Meta, old_size: i64, new: &Meta, new_size: i64) -> Vec<Event> {

@@ -24,6 +24,7 @@ fn record_line(id: &str, m: &body::Meta, data: &[u8]) -> Value {
         "agent": m.agent,
         "uploaded": m.uploaded,
         "updated": m.updated,
+        "updated_by": m.updated_by,
         "ip": m.ip,
         "data": data,
         "config": {
@@ -183,6 +184,7 @@ pub fn import(db: &Db, path: &str, replace: bool) -> ApiResult<Value> {
                         uploaded: v["uploaded"].as_u64().unwrap_or(0),
                         updated: v["updated"].as_u64().unwrap_or(0),
                         ip: v["ip"].as_str().unwrap_or("").to_string(),
+                        updated_by: v["updated_by"].as_str().map(str::to_string),
                     },
                 )?;
                 nr += 1;

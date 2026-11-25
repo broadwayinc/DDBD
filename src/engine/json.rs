@@ -30,6 +30,7 @@ pub fn record_json(id: &str, m: &Meta, data: &[u8]) -> Value {
             "referencing_limit": m.source.referencing_limit,
             "prevent_multiple_referencing": m.source.prevent_multiple_referencing,
             "can_remove_referencing_records": m.source.can_remove_referencing_records,
+            "can_modify_referencing_records": m.source.can_modify_referencing_records,
             "only_granted_can_reference": m.source.only_granted_can_reference,
             "allow_granted_to_grant_others": m.source.allow_granted_to_grant_others,
             "referencing_index_restrictions": m.source.referencing_index_restrictions.iter().map(restriction_json).collect::<Vec<_>>(),
@@ -38,6 +39,7 @@ pub fn record_json(id: &str, m: &Meta, data: &[u8]) -> Value {
         "referenced_count": m.referenced_count,
         "uploaded": m.uploaded,
         "updated": m.updated,
+        "updated_by": m.updated_by,
         "ip": m.ip,
         "data": data,
     })
