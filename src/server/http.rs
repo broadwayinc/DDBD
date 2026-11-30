@@ -351,6 +351,20 @@ async fn handle_request(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAd
         };
     }
 
+    // a query for public records needs no session: no token is looked up, and no record is checked one by one
+    if method == "getRecords" && query::is_public_query(&body) {
+        let coll = collection_of(&body);
+        let d2 = db.clone();
+        let r = tokio::task::spawn_blocking(move || query::get_records_public_bytes(&d2, &body))
+            .await
+            .unwrap_or_else(|e| Err(ApiError::internal(format!("request failed: {e}"))));
+        log_line("-", &method, &coll, started.elapsed().as_millis(), r.as_ref().err().map(|e| e.code));
+        return match r {
+            Ok(b) => json_text_response(200, b),
+            Err(e) => error_response(&e),
+        };
+    }
+
     let Some(token) = token else {
         return error_response(&ApiError::unauthorized("Sign in first: send Authorization: Bearer <session token or agent key>."));
     };

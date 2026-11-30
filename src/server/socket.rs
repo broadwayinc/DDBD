@@ -167,6 +167,14 @@ fn request(srv: &Arc<Server>, line: &str, session: &mut Option<Session>, ip: &st
         return Ok(serde_json::to_vec(&v).unwrap());
     }
 
+    // a query for public records needs no session, signed in or not: nothing is looked up or checked
+    if method == "getRecords" && query::is_public_query(&body) {
+        let coll = collection_of(&body);
+        let res = query::get_records_public_bytes(db, &body);
+        log_line("-", &method, &coll, started.elapsed().as_millis(), res.as_ref().err().map(|e| e.code));
+        return res;
+    }
+
     let Some(s) = session.as_ref() else {
         return Err(ApiError::unauthorized("Sign in first on this connection: {\"method\": \"login\", \"body\": {\"username\": ..., \"password\": ...}} or {\"method\": \"login\", \"body\": {\"key\": \"<agent key>\"}}."));
     };

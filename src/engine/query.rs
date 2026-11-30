@@ -238,14 +238,38 @@ pub fn record_from_bytes(id: &str, bytes: &[u8]) -> Option<(Meta, Value)> {
 
 /// getRecords, answered as a JSON value (for the admin socket and deleteRecords by query).
 pub fn get_records(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
-    let (list, cursor, end) = get_records_with(db, c, body, &mut |id, m, data| super::json::record_json(id, m, data))?;
+    let (list, cursor, end) = get_records_with(db, c, body, false, &mut |id, m, data| super::json::record_json(id, m, data))?;
     Ok(page(list, cursor, end))
+}
+
+/// A getRecords body that asks only for public records: a collection at access level 00
+/// (`collection: {name, access_level: "00"}`), with no subscription, reference, record id, unique id, private key
+/// or `$user_id`. Every record in that range may be read by anyone, so such a query needs no session.
+pub fn is_public_query(body: &Value) -> bool {
+    let Some(q) = body.get("query").and_then(Value::as_object) else { return false };
+    let Some(c) = q.get("collection").and_then(Value::as_object) else { return false };
+    let set = |o: &serde_json::Map<String, Value>, k: &str| o.get(k).is_some_and(|v| !v.is_null());
+    c.get("access_level").and_then(Value::as_str) == Some("00")
+        && !set(c, "subscription")
+        && !["reference", "record_id", "unique_id", "private_key"].iter().any(|k| set(q, k))
+        && q.get("index").and_then(|i| i.get("name")).and_then(Value::as_str) != Some("$user_id")
+}
+
+/// A public query (`is_public_query`), answered with no session and no access check: it reads only the level-00
+/// range of the collection, where every record may be read by anyone. Written as JSON text like get_records_bytes.
+pub fn get_records_public_bytes(db: &Db, body: &Value) -> ApiResult<Vec<u8>> {
+    let (list, cursor, end) = get_records_with(db, &Caller::public(), body, true, &mut |id, m, data| {
+        let mut out = Vec::with_capacity(1024 + data.len());
+        super::json::write_record_json(&mut out, id, m, data);
+        out
+    })?;
+    Ok(super::json::page_bytes(list, cursor, end))
 }
 
 /// getRecords, answered as JSON text (the HTTP API): the same answer as `get_records`, written straight
 /// from the stored records without building a JSON tree.
 pub fn get_records_bytes(db: &Db, c: &Caller, body: &Value) -> ApiResult<Vec<u8>> {
-    let (list, cursor, end) = get_records_with(db, c, body, &mut |id, m, data| {
+    let (list, cursor, end) = get_records_with(db, c, body, false, &mut |id, m, data| {
         let mut out = Vec::with_capacity(1024 + data.len());
         super::json::write_record_json(&mut out, id, m, data);
         out
@@ -255,13 +279,19 @@ pub fn get_records_bytes(db: &Db, c: &Caller, body: &Value) -> ApiResult<Vec<u8>
 
 type Page<T> = (Vec<T>, Option<Vec<u8>>, bool);
 
-/// The query itself; `render` turns each readable record into the answer's form.
-fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, render: &mut impl FnMut(&str, &Meta, &[u8]) -> T) -> ApiResult<Page<T>> {
+/// The query itself; `render` turns each readable record into the answer's form. `public`: a query for public
+/// records with nobody signed in (is_public_query); the records are not checked one by one, so it is refused unless
+/// the scope is exactly the collection's level-00 range.
+fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, public: bool, render: &mut impl FnMut(&str, &Meta, &[u8]) -> T) -> ApiResult<Page<T>> {
     let q = super::json::query_ref(body, true)?;
     let qo = q.as_object().ok_or_else(|| ApiError::invalid("query must be an object."))?;
     only_keys(qo, "query", &["record_id", "unique_id", "collection", "index", "tag", "reference", "private_key"])?;
     let f = fetch_opts(body, true)?;
     let private_key = opt_str(qo, "private_key")?;
+    // a public query reads ranges only, never a record by id
+    if public && (qo.get("record_id").is_some_and(|v| !v.is_null()) || qo.get("unique_id").is_some_and(|v| !v.is_null())) {
+        return Err(ApiError::unauthorized("Sign in first: send Authorization: Bearer <session token or agent key>."));
+    }
 
     // direct lookups
     let direct = match (opt_str(qo, "record_id")?, opt_str(qo, "unique_id")?) {
@@ -338,6 +368,9 @@ fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, render: &mut impl FnMu
         mine || is_granted(db, &owner, &c.user_id)?
     });
     let sub = sub.unwrap_or_default();
+    if public && !(view == V_COLL && level.as_deref() == Some("00") && sub.is_empty() && ref_user.is_none() && private_key.is_none()) {
+        return Err(ApiError::unauthorized("Sign in first: send Authorization: Bearer <session token or agent key>."));
+    }
     if !sub.is_empty() && !c.admin && !ref_access && sub != c.user_id && !is_active_subscriber(db, &sub, &c.user_id)? {
         return Err(ApiError::denied(format!("These are subscription records of user {sub}; subscribe to them first.")));
     }
@@ -488,7 +521,8 @@ fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, render: &mut impl FnMu
     };
 
     let bases: Vec<Vec<u8>> = scopes.iter().map(|s| s.bytes()).collect();
-    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), |id, m| can_read(db, c, id, m, private_key), render)
+    // public: every record of the level-00 range may be read by anyone (checked above), so none is checked again
+    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), |id, m| if public { Ok(true) } else { can_read(db, c, id, m, private_key) }, render)
 }
 
 /// Scans the ranges under every base key (a scope, or a refby range), merges them in order, and

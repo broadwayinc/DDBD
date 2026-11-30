@@ -25,6 +25,11 @@ impl Caller {
         Caller { user_id: String::new(), username: "admin".into(), level: 99, admin: true, agent: None }
     }
 
+    /// Nobody signed in: reads only public records (a query for level 00, see query::is_public_query).
+    pub fn public() -> Caller {
+        Caller { user_id: String::new(), username: "-".into(), level: 0, admin: false, agent: None }
+    }
+
     pub fn eff_level(&self) -> u8 {
         if self.admin {
             return 99;
