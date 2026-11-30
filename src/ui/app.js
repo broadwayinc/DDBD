@@ -1542,6 +1542,7 @@ const SETTINGS = [
   ["Keep times", [["notify_keep", "Keep missed notifications for", "duration", "1d (30m, 12h, 1d, 7d)"], ["private_key_ttl", "Private access keys last", "duration", "1h (30m, 1h, 1d)"]]],
   ["Sign-in", [["session_idle_hours", "User sessions end after (hours without use)", "number", "24"], ["login_free_attempts", "Failed sign-ins before slowing down", "number", "5"], ["login_max_delay", "Longest wait between sign-in attempts", "duration", "15m"], ["admin_session_idle_minutes", "Admin sessions end after (minutes without use)", "number", "60"]]],
   ["Network", [["port", "Port", "number", "7070"], ["bind", "Listen address (0.0.0.0 = every address, 127.0.0.1 = this machine only)", "text", "0.0.0.0"], ["tls", "TLS (turning it on makes a self-signed certificate if none exists)", "bool", ""], ["tls_cert", "Certificate file, PEM (empty = the one made by init)", "path", "/srv/ddbd/tls/cert.pem"], ["tls_key", "Key file, PEM", "path", "/srv/ddbd/tls/key.pem"]]],
+  ["Browsers", [["cors_origins", "Sites whose pages may call DDBD from the browser (CORS), separated by spaces. * = any site. Empty = none.", "list", "https://app.example.com"]]],
   ["Storage", [["rocksdb.block_cache_mb", "Block cache (MB, at least 8)", "number", "256"], ["rocksdb.blob_min_kb", "Store record bodies in blob files from (KB)", "number", "4"]]],
 ];
 async function settings(main) {
@@ -1565,10 +1566,10 @@ async function settings(main) {
         control = cb.el;
         inputs[key] = () => cb.input.checked;
       } else {
-        const inp = advInput({ type: kind === "number" ? "number" : "text", value: val === null || val === undefined ? "" : String(val), "aria-label": label, placeholder: ph, class: "bq-adv-input" + (kind === "path" ? " bq-adv-input--wide" : "") });
+        const inp = advInput({ type: kind === "number" ? "number" : "text", value: val === null || val === undefined ? "" : kind === "list" ? val.join(" ") : String(val), "aria-label": label, placeholder: ph, class: "bq-adv-input" + (kind === "path" || kind === "list" ? " bq-adv-input--wide" : "") });
         if (kind === "number") inp.min = "0";
         control = inp;
-        inputs[key] = () => (kind === "number" ? (inp.value.trim() === "" ? null : Number(inp.value)) : kind === "path" ? (inp.value.trim() === "" ? null : inp.value.trim()) : inp.value.trim());
+        inputs[key] = () => (kind === "number" ? (inp.value.trim() === "" ? null : Number(inp.value)) : kind === "list" ? inp.value.split(/[\s,]+/).filter(Boolean) : kind === "path" ? (inp.value.trim() === "" ? null : inp.value.trim()) : inp.value.trim());
       }
       const running = s.running[key];
       const diff = !s.live.includes(key) && JSON.stringify(running) !== JSON.stringify(val);

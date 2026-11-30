@@ -24,6 +24,7 @@ pub const LIVE: &[&str] = &[
     "max_indexes",
     "max_tags",
     "admin_session_idle_minutes",
+    "cors_origins",
 ];
 pub const ON_RESTART: &[&str] = &["port", "bind", "tls", "tls_cert", "tls_key", "rocksdb.block_cache_mb", "rocksdb.blob_min_kb"];
 
@@ -113,6 +114,7 @@ fn settings_json(c: &Config) -> Value {
         "max_indexes": c.max_indexes,
         "max_tags": c.max_tags,
         "admin_session_idle_minutes": c.admin_session_idle_minutes,
+        "cors_origins": c.cors_origins,
         "rocksdb.block_cache_mb": c.rocksdb.block_cache_mb,
         "rocksdb.blob_min_kb": c.rocksdb.blob_min_kb,
     })
@@ -137,6 +139,41 @@ fn as_dur(k: &str, v: &Value) -> ApiResult<String> {
         Some(ms) if ms > 0 => Ok(s.trim().to_string()),
         _ => Err(ApiError::invalid(format!("{k} = \"{s}\" is not a duration. Use forms like 30m, 12h, 1d."))),
     }
+}
+
+/// cors_origins: a list, or one string with the sites separated by spaces or commas. Each is "*" or a site
+/// address: http:// or https://, a host, and a port when it is not the default; no path.
+fn as_origins(v: &Value) -> ApiResult<Vec<String>> {
+    let items: Vec<String> = match v {
+        Value::Null => vec![],
+        Value::String(s) => s.split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(String::from).collect(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(String::from).ok_or_else(|| ApiError::invalid("cors_origins must be a list of site addresses.")))
+            .collect::<ApiResult<_>>()?,
+        _ => return Err(ApiError::invalid("cors_origins must be a list of site addresses.")),
+    };
+    let mut out: Vec<String> = vec![];
+    for raw in items {
+        let o = raw.trim().trim_end_matches('/').to_string();
+        let ok = o == "*"
+            || ["http://", "https://"].iter().any(|s| {
+                o.to_ascii_lowercase().starts_with(s) && {
+                    let host = &o[s.len()..];
+                    !host.is_empty() && !host.contains(['/', '?', '#', ' ', '@'])
+                }
+            });
+        if !ok {
+            return Err(ApiError::invalid(format!(
+                "cors_origins: \"{raw}\" is not a site address. Use the form https://app.example.com (with :port when it is not the default port), or * for any site."
+            )));
+        }
+        let o = o.to_ascii_lowercase();
+        if !out.contains(&o) {
+            out.push(o);
+        }
+    }
+    Ok(out)
 }
 
 /// Saves changes to ddbd.toml; live settings apply now, the rest on the next start.
@@ -177,6 +214,7 @@ pub fn settings_set(db: &Db, changes: &Map<String, Value>) -> ApiResult<Value> {
             "max_indexes" => file.max_indexes = as_u64(k, v, 0)? as usize,
             "max_tags" => file.max_tags = as_u64(k, v, 0)? as usize,
             "admin_session_idle_minutes" => file.admin_session_idle_minutes = as_u64(k, v, 1)?,
+            "cors_origins" => file.cors_origins = as_origins(v)?,
             "rocksdb.block_cache_mb" => file.rocksdb.block_cache_mb = as_u64(k, v, 8)?,
             "rocksdb.blob_min_kb" => file.rocksdb.blob_min_kb = as_u64(k, v, 1)?,
             other => return Err(ApiError::invalid(format!("Unknown setting \"{other}\"."))),
@@ -201,6 +239,7 @@ pub fn settings_set(db: &Db, changes: &Map<String, Value>) -> ApiResult<Value> {
     run.max_indexes = file.max_indexes;
     run.max_tags = file.max_tags;
     run.admin_session_idle_minutes = file.admin_session_idle_minutes;
+    run.cors_origins = file.cors_origins.clone();
     db.set_cfg(run);
     settings_get(db)
 }

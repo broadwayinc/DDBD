@@ -35,6 +35,9 @@ pub struct Config {
     pub log: String,
     /// Web admin sessions end after this many idle minutes.
     pub admin_session_idle_minutes: u64,
+    /// Sites whose pages may call the API from a browser (CORS), like "https://app.example.com", or "*"
+    /// for any site. Empty (the default): no site may.
+    pub cors_origins: Vec<String>,
     pub rocksdb: RocksSettings,
 }
 
@@ -55,6 +58,7 @@ impl Default for Config {
             max_tags: 0,
             log: "stdout".into(),
             admin_session_idle_minutes: 60,
+            cors_origins: vec![],
             rocksdb: RocksSettings::default(),
         }
     }

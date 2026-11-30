@@ -3,6 +3,7 @@
 use crate::codec::body::{Meta, Restriction};
 use crate::codec::keys::Val;
 use crate::error::{ApiError, ApiResult};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 pub fn record_json(id: &str, m: &Meta, data: &[u8]) -> Value {
@@ -43,6 +44,123 @@ pub fn record_json(id: &str, m: &Meta, data: &[u8]) -> Value {
         "ip": m.ip,
         "data": data,
     })
+}
+
+// The same record as `record_json`, written straight to JSON text: no JSON tree is built, and the stored
+// data (JSON text written by serde_json) is copied as it is. Fields are listed in the order serde_json
+// writes the keys of `record_json`'s objects (sorted), so both give the same text.
+
+#[derive(Serialize)]
+struct RecordOut<'a> {
+    agent: &'a Option<crate::codec::body::AgentTag>,
+    collection: CollectionOut<'a>,
+    data: Option<&'a serde_json::value::RawValue>,
+    index: Vec<IndexOut<'a>>,
+    ip: &'a str,
+    readonly: bool,
+    record_id: &'a str,
+    reference: &'a Option<String>,
+    referenced_count: u64,
+    source: SourceOut<'a>,
+    tags: &'a [String],
+    unique_id: &'a Option<String>,
+    updated: u64,
+    updated_by: &'a Option<String>,
+    uploaded: u64,
+    user_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct CollectionOut<'a> {
+    access_level: &'a str,
+    name: &'a str,
+    subscription: SubscriptionOut,
+}
+
+#[derive(Serialize)]
+struct SubscriptionOut {
+    feed_referencing_records: bool,
+    is_subscription_record: bool,
+    notify_referencing_records: bool,
+    notify_subscribers: bool,
+    upload_to_feed: bool,
+}
+
+#[derive(Serialize)]
+struct IndexOut<'a> {
+    name: &'a str,
+    value: Value,
+}
+
+#[derive(Serialize)]
+struct SourceOut<'a> {
+    allow_granted_to_grant_others: bool,
+    can_modify_referencing_records: bool,
+    can_remove_referencing_records: bool,
+    only_granted_can_reference: bool,
+    prevent_multiple_referencing: bool,
+    referencing_index_restrictions: Vec<RestrictionOut<'a>>,
+    referencing_limit: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct RestrictionOut<'a> {
+    condition: &'a Option<String>,
+    name: &'a str,
+    range: Option<Value>,
+    value: Option<Value>,
+}
+
+/// Appends the record's JSON text (the same text `record_json` serializes to) to `out`.
+pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &Meta, data: &[u8]) {
+    let data = if data.is_empty() { None } else { serde_json::from_slice::<&serde_json::value::RawValue>(data).ok() };
+    let rec = RecordOut {
+        agent: &m.agent,
+        collection: CollectionOut {
+            access_level: &m.level,
+            name: &m.collection,
+            subscription: SubscriptionOut {
+                feed_referencing_records: m.sub.feed_referencing_records,
+                is_subscription_record: m.sub.is_subscription_record,
+                notify_referencing_records: m.sub.notify_referencing_records,
+                notify_subscribers: m.sub.notify_subscribers,
+                upload_to_feed: m.sub.upload_to_feed,
+            },
+        },
+        data,
+        index: m.index.iter().map(|(n, v)| IndexOut { name: n, value: v.to_json() }).collect(),
+        ip: &m.ip,
+        readonly: m.readonly,
+        record_id: id,
+        reference: &m.reference,
+        referenced_count: m.referenced_count,
+        source: SourceOut {
+            allow_granted_to_grant_others: m.source.allow_granted_to_grant_others,
+            can_modify_referencing_records: m.source.can_modify_referencing_records,
+            can_remove_referencing_records: m.source.can_remove_referencing_records,
+            only_granted_can_reference: m.source.only_granted_can_reference,
+            prevent_multiple_referencing: m.source.prevent_multiple_referencing,
+            referencing_index_restrictions: m
+                .source
+                .referencing_index_restrictions
+                .iter()
+                .map(|r| RestrictionOut {
+                    condition: &r.condition,
+                    name: &r.name,
+                    range: r.range.as_ref().map(|v| v.to_json()),
+                    value: r.value.as_ref().map(|v| v.to_json()),
+                })
+                .collect(),
+            referencing_limit: m.source.referencing_limit,
+        },
+        tags: &m.tags,
+        unique_id: &m.unique_id,
+        updated: m.updated,
+        updated_by: &m.updated_by,
+        uploaded: m.uploaded,
+        user_id: &m.user_id,
+    };
+    serde_json::to_writer(out, &rec).expect("a record encodes");
 }
 
 fn restriction_json(r: &Restriction) -> Value {
@@ -167,11 +285,35 @@ pub fn fetch_opts(body: &Value, default_asc: bool) -> ApiResult<Fetch> {
     Ok(Fetch { limit, ascending, start_key })
 }
 
-pub fn page(list: Vec<Value>, cursor: Option<Vec<u8>>, end: bool) -> Value {
+fn start_key(cursor: &Option<Vec<u8>>, end: bool) -> String {
     use base64::Engine;
-    let sk = match (&cursor, end) {
-        (Some(c), false) => Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(c)),
-        _ => Value::String("end".into()),
-    };
-    json!({"list": list, "start_key": sk, "end_of_list": end})
+    match (cursor, end) {
+        (Some(c), false) => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(c),
+        _ => "end".into(),
+    }
+}
+
+/// One page of results. The list moves into the answer as it is (json! would copy every record in it).
+pub fn page(list: Vec<Value>, cursor: Option<Vec<u8>>, end: bool) -> Value {
+    let mut o = Map::new();
+    o.insert("end_of_list".into(), Value::Bool(end));
+    o.insert("list".into(), Value::Array(list));
+    o.insert("start_key".into(), Value::String(start_key(&cursor, end)));
+    Value::Object(o)
+}
+
+/// The same page as `page`, written as JSON text from records already written by `write_record_json`.
+pub fn page_bytes(list: Vec<Vec<u8>>, cursor: Option<Vec<u8>>, end: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + list.iter().map(|r| r.len() + 1).sum::<usize>());
+    out.extend_from_slice(if end { b"{\"end_of_list\":true,\"list\":[" } else { b"{\"end_of_list\":false,\"list\":[" });
+    for (i, r) in list.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(r);
+    }
+    out.extend_from_slice(b"],\"start_key\":");
+    serde_json::to_writer(&mut out, &start_key(&cursor, end)).expect("a string encodes");
+    out.push(b'}');
+    out
 }

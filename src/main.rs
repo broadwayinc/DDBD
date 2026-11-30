@@ -312,6 +312,7 @@ fn start(
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
         }
+        server::log_flush();
         println!("\n{}: refusing new requests, finishing the ones in progress...", if db.restart.load(Ordering::SeqCst) { "Restarting" } else { "Stopping" });
         let _ = stop_tx.send(true);
         status.abort();
@@ -323,6 +324,7 @@ fn start(
     });
     let _ = std::fs::remove_file(&sock);
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    server::log_flush();
     // what is in memory goes to disk now, so the next start opens at once instead of replaying the log
     if let Err(e) = db.store.flush_all() {
         println!("Could not write everything to disk before stopping ({}); the next start replays the log.", e.message);

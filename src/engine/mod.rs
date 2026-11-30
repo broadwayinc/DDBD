@@ -62,6 +62,9 @@ pub struct Db {
     pub admin_sessions: Mutex<HashMap<String, u64>>,
     /// Requests that write records, running now (see `writing` and `busy`).
     writers: AtomicUsize,
+    /// The level marks (see catalog::k_level) held in memory: collection -> levels it uses. Queries read
+    /// them here, and a save writes a mark only for a level its collection did not use yet.
+    pub level_marks: RwLock<HashMap<String, std::collections::BTreeSet<String>>>,
 }
 
 /// Counts one request that writes records for as long as it is alive.
@@ -106,6 +109,7 @@ impl Db {
             restart: AtomicBool::new(false),
             admin_sessions: Mutex::new(HashMap::new()),
             writers: AtomicUsize::new(0),
+            level_marks: RwLock::new(HashMap::new()),
         };
         // the ntf sequence must also be above every stored notification: a user's notifications are in
         // sequence order, so the last key of each user is enough (one seek per user, not a full read)
@@ -135,7 +139,9 @@ impl Db {
                 .map_err(|e| e.message)?;
         }
         users::load_sessions(&db).map_err(|e| e.message)?;
-        // at every start, not once: a folder written meanwhile by a version without level marks is covered too
+        // the stored marks into memory, then, at every start and not once, the marks of a folder written
+        // meanwhile by a version without them
+        catalog::load_level_marks(&db).map_err(|e| e.message)?;
         catalog::build_level_marks(&db).map_err(|e| e.message)?;
         if db.store.get(CF_META, b"user_index_v1").map_err(|e| e.message)?.is_none() {
             users::reindex_users(&db).map_err(|e| e.message)?;
@@ -232,6 +238,11 @@ impl Db {
     /// The settings in force (limits and keep times can change while running).
     pub fn cfg(&self) -> Config {
         self.config.read().unwrap().clone()
+    }
+
+    /// Whether a browser page from `origin` may call the API (the cors_origins setting).
+    pub fn cors_allows(&self, origin: &str) -> bool {
+        self.config.read().unwrap().cors_origins.iter().any(|o| o == "*" || o.eq_ignore_ascii_case(origin))
     }
 
     pub fn set_cfg(&self, c: Config) {

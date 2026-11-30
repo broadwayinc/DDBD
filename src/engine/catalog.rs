@@ -9,7 +9,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::store::{Batch, CF_CAT, CF_IX, CF_UNQ};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CollStat {
@@ -101,22 +101,40 @@ pub fn k_level(c: &str, lvl: &str) -> Vec<u8> {
     k
 }
 
-/// Marks the record's collection and level as used, in the record's own batch.
-pub fn mark_level(b: &mut Batch, c: &str, lvl: &str) {
-    if lvl != "**" {
+/// Marks the record's collection and level as used, in the record's own batch. Only the first record at a
+/// level writes the mark; it goes into memory at once, so a query may open that level's (still empty)
+/// range a moment before the batch is written, which answers nothing.
+pub fn mark_level(db: &Db, b: &mut Batch, c: &str, lvl: &str) {
+    if lvl == "**" {
+        return;
+    }
+    if db.level_marks.read().unwrap().get(c).is_some_and(|s| s.contains(lvl)) {
+        return;
+    }
+    if db.level_marks.write().unwrap().entry(c.to_string()).or_default().insert(lvl.to_string()) {
         b.put(CF_CAT, &k_level(c, lvl), b"");
     }
 }
 
-/// The levels a collection uses, lowest first.
-pub fn levels(db: &Db, c: &str) -> ApiResult<Vec<String>> {
-    let p = coll_pre(b'L', c);
-    let mut out = vec![];
-    db.store.scan_prefix(CF_CAT, &p, |k, _| {
-        out.push(String::from_utf8_lossy(&k[p.len()..]).into_owned());
+/// Reads every stored level mark into memory (at start).
+pub fn load_level_marks(db: &Db) -> ApiResult<()> {
+    let mut marks: HashMap<String, BTreeSet<String>> = HashMap::new();
+    db.store.scan_prefix(CF_CAT, b"L", |k, _| {
+        // L coll\0 level
+        if let Some(sep) = k[1..].iter().position(|&x| x == 0) {
+            let coll = String::from_utf8_lossy(&k[1..1 + sep]).into_owned();
+            let lvl = String::from_utf8_lossy(&k[2 + sep..]).into_owned();
+            marks.entry(coll).or_default().insert(lvl);
+        }
         true
     })?;
-    Ok(out)
+    *db.level_marks.write().unwrap() = marks;
+    Ok(())
+}
+
+/// The levels a collection uses, lowest first.
+pub fn levels(db: &Db, c: &str) -> ApiResult<Vec<String>> {
+    Ok(db.level_marks.read().unwrap().get(c).map(|s| s.iter().cloned().collect()).unwrap_or_default())
 }
 
 /// Writes the level marks of a data folder made before they existed, from the query keys themselves:
@@ -135,7 +153,7 @@ pub fn build_level_marks(db: &Db) -> ApiResult<()> {
         let mut parts = k[1..].splitn(3, |&x| x == 0);
         let (Some(coll), Some(lvl)) = (parts.next(), parts.next()) else { break };
         let (coll, lvl) = (String::from_utf8_lossy(coll).into_owned(), String::from_utf8_lossy(lvl).into_owned());
-        mark_level(&mut b, &coll, &lvl);
+        mark_level(db, &mut b, &coll, &lvl);
         let mut next = vec![b'C'];
         push_comp(&mut next, &coll);
         push_comp(&mut next, &lvl);

@@ -1,7 +1,7 @@
 //! RocksDB storage. Everything else goes through these helpers.
 
 use crate::config::Config;
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor, DBCompressionType, Options, ReadOptions, WriteBatch,
     DB,
@@ -182,11 +182,6 @@ impl Store {
         Ok(self.db.write(b)?)
     }
 
-    pub fn multi_get(&self, cf: &str, keys: &[Vec<u8>]) -> ApiResult<Vec<Option<Vec<u8>>>> {
-        let h = self.cf(cf);
-        let res = self.db.multi_get_cf(keys.iter().map(|k| (h, k.as_slice())));
-        res.into_iter().map(|r| r.map_err(ApiError::from)).collect()
-    }
 
     /// Visits keys in `[lo, hi)` in order. `f` returns false to stop.
     pub fn scan(

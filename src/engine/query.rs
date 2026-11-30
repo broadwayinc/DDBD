@@ -236,7 +236,27 @@ pub fn record_from_bytes(id: &str, bytes: &[u8]) -> Option<(Meta, Value)> {
     Some((m, j))
 }
 
+/// getRecords, answered as a JSON value (for the admin socket and deleteRecords by query).
 pub fn get_records(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
+    let (list, cursor, end) = get_records_with(db, c, body, &mut |id, m, data| super::json::record_json(id, m, data))?;
+    Ok(page(list, cursor, end))
+}
+
+/// getRecords, answered as JSON text (the HTTP API): the same answer as `get_records`, written straight
+/// from the stored records without building a JSON tree.
+pub fn get_records_bytes(db: &Db, c: &Caller, body: &Value) -> ApiResult<Vec<u8>> {
+    let (list, cursor, end) = get_records_with(db, c, body, &mut |id, m, data| {
+        let mut out = Vec::with_capacity(1024 + data.len());
+        super::json::write_record_json(&mut out, id, m, data);
+        out
+    })?;
+    Ok(super::json::page_bytes(list, cursor, end))
+}
+
+type Page<T> = (Vec<T>, Option<Vec<u8>>, bool);
+
+/// The query itself; `render` turns each readable record into the answer's form.
+fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, render: &mut impl FnMut(&str, &Meta, &[u8]) -> T) -> ApiResult<Page<T>> {
     let q = query_of(body, true)?;
     let qo = q.as_object().ok_or_else(|| ApiError::invalid("query must be an object."))?;
     only_keys(qo, "query", &["record_id", "unique_id", "collection", "index", "tag", "reference", "private_key"])?;
@@ -255,7 +275,7 @@ pub fn get_records(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
         if !can_read(db, c, &id, &m, private_key)? {
             return Err(ApiError::denied(format!("You have no access to record {id}.")));
         }
-        return Ok(page(vec![super::json::record_json(&id, &m, &data)], None, true));
+        return Ok((vec![render(&id, &m, &data)], None, true));
     }
 
     // scope
@@ -410,14 +430,22 @@ pub fn get_records(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
             }
         }
         let plan = Plan { ranges: vec![(vec![], vec![END])], dedup: None };
-        let (list, cursor, end) = run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), |id, m| {
-            // a tag is not part of the refby key: it is the one condition checked on the record
-            if !tag.is_empty() && !m.tags.iter().any(|t| t == &tag) {
-                return Ok(false);
-            }
-            can_read(db, c, id, m, private_key)
-        })?;
-        return Ok(page(list, cursor, end));
+        return run(
+            db,
+            &bases,
+            &plan,
+            f.ascending,
+            f.limit,
+            f.start_key.as_deref(),
+            |id, m| {
+                // a tag is not part of the refby key: it is the one condition checked on the record
+                if !tag.is_empty() && !m.tags.iter().any(|t| t == &tag) {
+                    return Ok(false);
+                }
+                can_read(db, c, id, m, private_key)
+            },
+            render,
+        );
     }
 
     match &level {
@@ -460,15 +488,13 @@ pub fn get_records(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
     };
 
     let bases: Vec<Vec<u8>> = scopes.iter().map(|s| s.bytes()).collect();
-    let (list, cursor, end) = run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), |id, m| {
-        can_read(db, c, id, m, private_key)
-    })?;
-    Ok(page(list, cursor, end))
+    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), |id, m| can_read(db, c, id, m, private_key), render)
 }
 
 /// Scans the ranges under every base key (a scope, or a refby range), merges them in order, and
-/// returns one page.
-fn run(
+/// returns one page. A record is decoded, checked with `allow`, and only then rendered.
+#[allow(clippy::too_many_arguments)]
+fn run<T>(
     db: &Db,
     bases: &[Vec<u8>],
     plan: &Plan,
@@ -476,7 +502,8 @@ fn run(
     limit: usize,
     cursor: Option<&[u8]>,
     allow: impl Fn(&str, &Meta) -> ApiResult<bool>,
-) -> ApiResult<(Vec<Value>, Option<Vec<u8>>, bool)> {
+    render: &mut impl FnMut(&str, &Meta, &[u8]) -> T,
+) -> ApiResult<Page<T>> {
     let store = &db.store;
     let snap = store.db.snapshot();
     let cf = store.cf(CF_IX);
@@ -558,12 +585,12 @@ fn run(
         if cand.is_empty() {
             return Ok((out, last, true));
         }
-        let keys: Vec<Vec<u8>> = cand.iter().map(|(_, id)| id.as_bytes().to_vec()).collect();
-        let bodies = store.multi_get(CF_REC, &keys)?;
+        // the bodies, read in one batch and used in place (pinned), not copied
+        let bodies = store.db.batched_multi_get_cf(store.cf(CF_REC), cand.iter().map(|(_, id)| id.as_bytes()), false);
         let n = cand.len();
         for (i, ((suffix, id), b)) in cand.into_iter().zip(bodies).enumerate() {
-            let Some(bytes) = b else { continue };
-            let Some((m, j)) = record_from_bytes(&id, &bytes) else { continue };
+            let Some(bytes) = b? else { continue };
+            let Some((m, data)) = body::decode(&bytes) else { continue };
             if let Some(kind) = plan.dedup {
                 let sort_part = &suffix[..suffix.len() - RECORD_ID_LEN];
                 if !dedup_keep(&m, kind, &plan.ranges, sort_part, asc) {
@@ -573,7 +600,7 @@ fn run(
             if !allow(&id, &m)? {
                 continue;
             }
-            out.push(j);
+            out.push(render(&id, &m, data));
             last = Some(suffix);
             if out.len() >= limit {
                 let end = exhausted && i == n - 1;

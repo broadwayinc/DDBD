@@ -31,6 +31,22 @@ pub fn json_response(status: u16, v: &Value) -> Response<Body> {
         .unwrap()
 }
 
+/// A JSON answer already written as text.
+pub fn json_text_response(status: u16, body: Vec<u8>) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(full(body))
+        .unwrap()
+}
+
+/// What a request answers with: a JSON value, or JSON text written by the method itself.
+enum Reply {
+    Value(Value),
+    Text(Vec<u8>),
+}
+
 pub fn error_response(e: &ApiError) -> Response<Body> {
     json_response(e.status, &json!({"error": {"code": e.code, "message": e.message}}))
 }
@@ -179,7 +195,42 @@ pub fn caller_for(db: &Db, token: &str) -> ApiResult<Caller> {
     Ok(Caller { user_id: u.user_id, username: u.username, level: u.level, admin: false, agent: None })
 }
 
+/// CORS: a browser page from a site listed in the cors_origins setting may call `/v1/<method>` (never the
+/// web admin's own `admin...` methods). Its preflight is answered here; its answers carry the headers that
+/// let the page read them. Other sites get no CORS headers, and their preflight the usual 405.
 async fn handle(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+    let cors = cors_origin(&srv.db, &req);
+    if let Some(origin) = &cors {
+        if req.method() == hyper::Method::OPTIONS {
+            return Response::builder()
+                .status(204)
+                .header("access-control-allow-origin", origin.clone())
+                .header("access-control-allow-methods", "GET, POST")
+                .header("access-control-allow-headers", "Authorization, Content-Type, Last-Event-ID")
+                .header("access-control-max-age", "600")
+                .header("vary", "Origin")
+                .body(full(Bytes::new()))
+                .unwrap();
+        }
+    }
+    let mut r = handle_request(srv, req, peer).await;
+    if let Some(origin) = cors {
+        r.headers_mut().insert("access-control-allow-origin", origin);
+        r.headers_mut().append("vary", hyper::header::HeaderValue::from_static("Origin"));
+    }
+    r
+}
+
+fn cors_origin(db: &Db, req: &Request<Incoming>) -> Option<hyper::header::HeaderValue> {
+    let origin = req.headers().get("origin")?;
+    let method = req.uri().path().strip_prefix("/v1")?;
+    if !(method.is_empty() || method.starts_with('/')) || method.trim_start_matches('/').starts_with("admin") {
+        return None;
+    }
+    db.cors_allows(origin.to_str().ok()?).then(|| origin.clone())
+}
+
+async fn handle_request(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     let db = srv.db.clone();
     db.stats.requests.fetch_add(1, Ordering::Relaxed);
     let path = req.uri().path().to_string();
@@ -307,12 +358,18 @@ async fn handle(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAddr) -> R
     let m2 = method.clone();
     // the log line needs only the collection, so the body itself moves to the worker thread uncopied
     let coll = collection_of(&body);
-    let r = tokio::task::spawn_blocking(move || -> (String, ApiResult<Value>) {
+    let r = tokio::task::spawn_blocking(move || -> (String, ApiResult<Reply>) {
         let c = match caller_for(&d2, &token) {
             Ok(c) => c,
             Err(e) => return (String::new(), Err(e)),
         };
-        (c.who(), dispatch(&d2, &c, &m2, &body, &ip, &token))
+        // getRecords answers with JSON text written straight from the stored records
+        let out = if m2 == "getRecords" {
+            query::get_records_bytes(&d2, &c, &body).map(Reply::Text)
+        } else {
+            dispatch(&d2, &c, &m2, &body, &ip, &token).map(Reply::Value)
+        };
+        (c.who(), out)
     })
     .await
     .unwrap_or_else(|e| (String::new(), Err(ApiError::internal(format!("request failed: {e}")))));
@@ -320,7 +377,10 @@ async fn handle(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAddr) -> R
     match res {
         Ok(v) => {
             log_line(&who, &method, &coll, started.elapsed().as_millis(), None);
-            json_response(200, &v)
+            match v {
+                Reply::Value(v) => json_response(200, &v),
+                Reply::Text(b) => json_text_response(200, b),
+            }
         }
         Err(e) => {
             log_line(&who, &method, &coll, started.elapsed().as_millis(), Some(e.code));

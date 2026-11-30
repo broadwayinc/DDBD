@@ -518,7 +518,7 @@ fn put_new(db: &Db, b: &mut Batch, id: &str, m: &Meta, data: &[u8], live: bool) 
     for k in record_keys(id, m, &[]) {
         b.put(CF_IX, &k, b"");
     }
-    super::catalog::mark_level(b, &m.collection, &m.level);
+    super::catalog::mark_level(db, b, &m.collection, &m.level);
     if let Some(u) = &m.unique_id {
         b.put(CF_UNQ, u.as_bytes(), id.as_bytes());
     }
@@ -763,7 +763,7 @@ fn update(db: &Db, c: &Caller, id: &str, e: Edit, ip: &str) -> ApiResult<Value> 
         b.put(CF_IX, k, b"");
     }
     if (&m.collection, &m.level) != (&old.collection, &old.level) {
-        super::catalog::mark_level(&mut b, &m.collection, &m.level);
+        super::catalog::mark_level(db, &mut b, &m.collection, &m.level);
     }
     let old_size = body::encode(&old, &old_data).len() as i64;
     let bytes = body::encode(&m, &data);
