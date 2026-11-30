@@ -244,11 +244,23 @@ fn start(
             .await
             .map_err(|e| format!("Could not listen on {}:{}: {e}", cfg.bind, cfg.port))?;
         server::admin_sock::serve(db.clone(), sock.clone()).await?;
+        let socket_listener = if cfg.socket_port > 0 {
+            Some(
+                tokio::net::TcpListener::bind((cfg.socket_bind.as_str(), cfg.socket_port))
+                    .await
+                    .map_err(|e| format!("Could not open the socket on {}:{}: {e}", cfg.socket_bind, cfg.socket_port))?,
+            )
+        } else {
+            None
+        };
         println!("DDBD {}  (schemaless, lexicographic, single binary)", env!("CARGO_PKG_VERSION"));
         println!("  data     {}", data.display());
         println!("  network  {}:{} ({})", cfg.bind, cfg.port, if tls.is_some() { "TLS" } else { "plain HTTP" });
         if let Some((_, fp)) = &tls {
             println!("  cert     SHA256 {fp}");
+        }
+        if socket_listener.is_some() {
+            println!("  socket   {}:{} (the user API without HTTP, for app servers; plain TCP)", cfg.socket_bind, cfg.socket_port);
         }
         println!("  admin    {} (only OS user {owner})", sock.display());
         println!(
@@ -276,6 +288,7 @@ fn start(
             login_slots: tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2)),
             stop: stop_rx.clone(),
         });
+        let socket_serving = socket_listener.map(|l| tokio::spawn(server::socket::serve(srv.clone(), l, stop_rx.clone())));
         let serving = tokio::spawn(server::http::serve(srv, listener, tls.map(|t| t.0), stop_rx));
 
         let d2 = db.clone();
@@ -316,6 +329,9 @@ fn start(
         println!("\n{}: refusing new requests, finishing the ones in progress...", if db.restart.load(Ordering::SeqCst) { "Restarting" } else { "Stopping" });
         let _ = stop_tx.send(true);
         status.abort();
+        if let Some(s) = socket_serving {
+            let _ = s.await;
+        }
         let _ = serving.await;
         db.stopping.store(true, Ordering::SeqCst);
         db.wake_worker();

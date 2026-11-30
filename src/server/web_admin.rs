@@ -26,7 +26,7 @@ pub const LIVE: &[&str] = &[
     "admin_session_idle_minutes",
     "cors_origins",
 ];
-pub const ON_RESTART: &[&str] = &["port", "bind", "tls", "tls_cert", "tls_key", "rocksdb.block_cache_mb", "rocksdb.blob_min_kb"];
+pub const ON_RESTART: &[&str] = &["port", "bind", "tls", "tls_cert", "tls_key", "socket_port", "socket_bind", "rocksdb.block_cache_mb", "rocksdb.blob_min_kb"];
 
 pub fn enabled(db: &Db) -> bool {
     matches!(db.store.get(CF_META, PW_KEY), Ok(Some(_)))
@@ -115,6 +115,8 @@ fn settings_json(c: &Config) -> Value {
         "max_tags": c.max_tags,
         "admin_session_idle_minutes": c.admin_session_idle_minutes,
         "cors_origins": c.cors_origins,
+        "socket_port": c.socket_port,
+        "socket_bind": c.socket_bind,
         "rocksdb.block_cache_mb": c.rocksdb.block_cache_mb,
         "rocksdb.blob_min_kb": c.rocksdb.blob_min_kb,
     })
@@ -215,6 +217,12 @@ pub fn settings_set(db: &Db, changes: &Map<String, Value>) -> ApiResult<Value> {
             "max_tags" => file.max_tags = as_u64(k, v, 0)? as usize,
             "admin_session_idle_minutes" => file.admin_session_idle_minutes = as_u64(k, v, 1)?,
             "cors_origins" => file.cors_origins = as_origins(v)?,
+            "socket_port" => file.socket_port = u16::try_from(as_u64(k, v, 0)?).map_err(|_| ApiError::invalid("socket_port must be 0 (off) to 65535."))?,
+            "socket_bind" => {
+                let s = v.as_str().ok_or_else(|| ApiError::invalid("socket_bind must be an address like 127.0.0.1."))?;
+                s.parse::<std::net::IpAddr>().map_err(|_| ApiError::invalid(format!("socket_bind = \"{s}\" is not an IP address.")))?;
+                file.socket_bind = s.to_string();
+            }
             "rocksdb.block_cache_mb" => file.rocksdb.block_cache_mb = as_u64(k, v, 8)?,
             "rocksdb.blob_min_kb" => file.rocksdb.blob_min_kb = as_u64(k, v, 1)?,
             other => return Err(ApiError::invalid(format!("Unknown setting \"{other}\"."))),

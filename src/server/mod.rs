@@ -1,6 +1,7 @@
 pub mod admin_sock;
 pub mod http;
 pub mod listen;
+pub mod socket;
 pub mod tls;
 pub mod ui;
 pub mod web_admin;

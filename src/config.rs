@@ -38,6 +38,10 @@ pub struct Config {
     /// Sites whose pages may call the API from a browser (CORS), like "https://app.example.com", or "*"
     /// for any site. Empty (the default): no site may.
     pub cors_origins: Vec<String>,
+    /// The socket (the user API without HTTP, for app servers): its port, 0 = off (the default).
+    pub socket_port: u16,
+    /// The socket's listen address. It speaks plain TCP, so the default keeps it on this machine.
+    pub socket_bind: String,
     pub rocksdb: RocksSettings,
 }
 
@@ -59,6 +63,8 @@ impl Default for Config {
             log: "stdout".into(),
             admin_session_idle_minutes: 60,
             cors_origins: vec![],
+            socket_port: 0,
+            socket_bind: "127.0.0.1".into(),
             rocksdb: RocksSettings::default(),
         }
     }

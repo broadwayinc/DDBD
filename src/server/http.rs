@@ -389,7 +389,7 @@ async fn handle_request(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAd
     }
 }
 
-fn collection_of(body: &Value) -> String {
+pub(crate) fn collection_of(body: &Value) -> String {
     let pick = |v: &Value| match v {
         Value::String(s) => Some(s.clone()),
         Value::Object(o) => o.get("name").and_then(Value::as_str).map(String::from),
