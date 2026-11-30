@@ -257,7 +257,7 @@ type Page<T> = (Vec<T>, Option<Vec<u8>>, bool);
 
 /// The query itself; `render` turns each readable record into the answer's form.
 fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, render: &mut impl FnMut(&str, &Meta, &[u8]) -> T) -> ApiResult<Page<T>> {
-    let q = query_of(body, true)?;
+    let q = super::json::query_ref(body, true)?;
     let qo = q.as_object().ok_or_else(|| ApiError::invalid("query must be an object."))?;
     only_keys(qo, "query", &["record_id", "unique_id", "collection", "index", "tag", "reference", "private_key"])?;
     let f = fetch_opts(body, true)?;

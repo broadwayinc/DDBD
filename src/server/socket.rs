@@ -116,10 +116,10 @@ fn request(srv: &Arc<Server>, line: &str, session: &mut Option<Session>, ip: &st
     let db = &srv.db;
     db.stats.requests.fetch_add(1, Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let req: Value = serde_json::from_str(line).map_err(|e| {
+    let mut req: Value = serde_json::from_str(line).map_err(|e| {
         ApiError::invalid(format!("The line is not valid JSON ({e}). Send one request per line: {{\"method\": \"<method>\", \"body\": {{...}}}}."))
     })?;
-    let o = req.as_object().ok_or_else(|| ApiError::invalid("A request is a JSON object: {\"method\": \"<method>\", \"body\": {...}}."))?;
+    let o = req.as_object_mut().ok_or_else(|| ApiError::invalid("A request is a JSON object: {\"method\": \"<method>\", \"body\": {...}}."))?;
     if let Some(k) = o.keys().find(|k| *k != "method" && *k != "body") {
         return Err(ApiError::invalid(format!("Unknown key \"{k}\". A request is {{\"method\": \"<method>\", \"body\": {{...}}}}.")));
     }
@@ -128,9 +128,10 @@ fn request(srv: &Arc<Server>, line: &str, session: &mut Option<Session>, ip: &st
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::invalid("\"method\" is required: {\"method\": \"<method>\", \"body\": {...}}."))?
         .to_string();
-    let body = match o.get("body") {
+    // moved out of the request, not copied
+    let body = match o.remove("body") {
         None | Some(Value::Null) => json!({}),
-        Some(b @ Value::Object(_)) => b.clone(),
+        Some(b @ Value::Object(_)) => b,
         Some(_) => return Err(ApiError::invalid("\"body\" must be a JSON object.")),
     };
 

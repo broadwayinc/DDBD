@@ -187,12 +187,12 @@ pub fn caller_for(db: &Db, token: &str) -> ApiResult<Caller> {
     let bad = || ApiError::unauthorized("Sign in first: send Authorization: Bearer <session token or agent key>.");
     if token.starts_with("dk_") {
         let a = agents::resolve(db, token)?.ok_or_else(|| ApiError::unauthorized("This agent key is unknown, revoked or expired."))?;
-        let u = users::get_user(db, &a.user_id)?.ok_or_else(bad)?;
-        return Ok(Caller { user_id: u.user_id, username: u.username, level: u.level, admin: false, agent: Some(a) });
+        let (username, level) = users::caller_user(db, &a.user_id)?.ok_or_else(bad)?;
+        return Ok(Caller { user_id: a.user_id.clone(), username, level, admin: false, agent: Some(a) });
     }
     let uid = users::session_user(db, token)?.ok_or_else(|| ApiError::unauthorized("Your session ended or is unknown; sign in again."))?;
-    let u = users::get_user(db, &uid)?.ok_or_else(bad)?;
-    Ok(Caller { user_id: u.user_id, username: u.username, level: u.level, admin: false, agent: None })
+    let (username, level) = users::caller_user(db, &uid)?.ok_or_else(bad)?;
+    Ok(Caller { user_id: uid, username, level, admin: false, agent: None })
 }
 
 /// CORS: a browser page from a site listed in the cors_origins setting may call `/v1/<method>` (never the

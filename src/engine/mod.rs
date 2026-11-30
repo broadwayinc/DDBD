@@ -60,6 +60,8 @@ pub struct Db {
     pub restart: AtomicBool,
     /// Web admin sessions: sha256(token) -> last use (ms). Memory only.
     pub admin_sessions: Mutex<HashMap<String, u64>>,
+    /// Each recent caller's username and level (users::caller_user).
+    pub user_cache: RwLock<users::UserCache>,
     /// Requests that write records, running now (see `writing` and `busy`).
     writers: AtomicUsize,
     /// The level marks (see catalog::k_level) held in memory: collection -> levels it uses. Queries read
@@ -108,6 +110,7 @@ impl Db {
             shutdown: tokio::sync::Notify::new(),
             restart: AtomicBool::new(false),
             admin_sessions: Mutex::new(HashMap::new()),
+            user_cache: RwLock::new(users::UserCache::default()),
             writers: AtomicUsize::new(0),
             level_marks: RwLock::new(HashMap::new()),
         };
@@ -236,6 +239,11 @@ impl Db {
     }
 
     /// The settings in force (limits and keep times can change while running).
+    /// session_idle_hours without copying the whole configuration (read on every request).
+    pub fn session_idle_hours(&self) -> u64 {
+        self.config.read().unwrap().session_idle_hours
+    }
+
     pub fn cfg(&self) -> Config {
         self.config.read().unwrap().clone()
     }

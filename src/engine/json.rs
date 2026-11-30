@@ -89,7 +89,23 @@ struct SubscriptionOut {
 #[derive(Serialize)]
 struct IndexOut<'a> {
     name: &'a str,
-    value: Value,
+    value: ValOut<'a>,
+}
+
+/// An index value written as `Val::to_json` would give it (whole numbers below 2^53 as integers), without building
+/// a JSON value first.
+struct ValOut<'a>(&'a Val);
+
+impl Serialize for ValOut<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Val::Bool(b) => s.serialize_bool(*b),
+            Val::Num(n) if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 => s.serialize_i64(*n as i64),
+            Val::Num(n) if n.is_finite() => s.serialize_f64(*n),
+            Val::Num(_) => s.serialize_unit(),
+            Val::Str(t) => s.serialize_str(t),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -107,8 +123,8 @@ struct SourceOut<'a> {
 struct RestrictionOut<'a> {
     condition: &'a Option<String>,
     name: &'a str,
-    range: Option<Value>,
-    value: Option<Value>,
+    range: Option<ValOut<'a>>,
+    value: Option<ValOut<'a>>,
 }
 
 /// Appends the record's JSON text (the same text `record_json` serializes to) to `out`.
@@ -128,7 +144,7 @@ pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &Meta, data: &[u8]) {
             },
         },
         data,
-        index: m.index.iter().map(|(n, v)| IndexOut { name: n, value: v.to_json() }).collect(),
+        index: m.index.iter().map(|(n, v)| IndexOut { name: n, value: ValOut(v) }).collect(),
         ip: &m.ip,
         readonly: m.readonly,
         record_id: id,
@@ -147,8 +163,8 @@ pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &Meta, data: &[u8]) {
                 .map(|r| RestrictionOut {
                     condition: &r.condition,
                     name: &r.name,
-                    range: r.range.as_ref().map(|v| v.to_json()),
-                    value: r.value.as_ref().map(|v| v.to_json()),
+                    range: r.range.as_ref().map(ValOut),
+                    value: r.value.as_ref().map(ValOut),
                 })
                 .collect(),
             referencing_limit: m.source.referencing_limit,
@@ -184,6 +200,18 @@ pub fn only_keys(o: &Map<String, Value>, what: &str, allowed: &[&str]) -> ApiRes
         }
     }
     Ok(())
+}
+
+/// `query_of` without the copy: the query object as it is in the body, with the same checks and messages.
+pub fn query_ref<'a>(body: &'a Value, required: bool) -> ApiResult<std::borrow::Cow<'a, Value>> {
+    let o = obj(body)?;
+    if let Some(k) = o.keys().find(|k| *k != "query" && *k != "fetch") {
+        return Err(ApiError::invalid(format!("Unknown key \"{k}\". The body is {{\"query\": {{...}}, \"fetch\": {{...}}}}; query fields go inside query.")));
+    }
+    match o.get("query") {
+        Some(q @ Value::Object(_)) => Ok(std::borrow::Cow::Borrowed(q)),
+        _ => query_of(body, required).map(std::borrow::Cow::Owned),
+    }
 }
 
 /// The `query` of a `{query, fetch}` body. Query fields belong inside `query`; any other top-level key is refused.

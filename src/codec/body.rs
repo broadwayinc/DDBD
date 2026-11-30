@@ -55,11 +55,56 @@ pub struct Notification {
 }
 
 /// The agent key that last wrote a record. Records written before the key id was kept hold the name alone.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum AgentTag {
     Key { key_id: String, name: String },
     Name(String),
+}
+
+// Read by the value's own type, as `#[serde(untagged)]` decided (a map or pair is a key, a string a name), without
+// buffering the value and trying each variant in turn.
+impl<'de> Deserialize<'de> for AgentTag {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = AgentTag;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an agent key {key_id, name} or a key name")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<AgentTag, E> {
+                Ok(AgentTag::Name(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<AgentTag, E> {
+                Ok(AgentTag::Name(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<AgentTag, A::Error> {
+                let (mut key_id, mut name) = (None, None);
+                while let Some(k) = m.next_key::<String>()? {
+                    match k.as_str() {
+                        "key_id" => key_id = Some(m.next_value::<String>()?),
+                        "name" => name = Some(m.next_value::<String>()?),
+                        _ => {
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match (key_id, name) {
+                    (Some(key_id), Some(name)) => Ok(AgentTag::Key { key_id, name }),
+                    _ => Err(serde::de::Error::custom("data did not match any variant of untagged enum AgentTag")),
+                }
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<AgentTag, A::Error> {
+                let key_id = s.next_element::<String>()?;
+                let name = s.next_element::<String>()?;
+                match (key_id, name) {
+                    (Some(key_id), Some(name)) => Ok(AgentTag::Key { key_id, name }),
+                    _ => Err(serde::de::Error::custom("data did not match any variant of untagged enum AgentTag")),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

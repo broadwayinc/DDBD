@@ -82,6 +82,48 @@ pub fn sha_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
+/// What each request needs about its caller, kept in memory: user id -> (username, level). Only the users who made
+/// requests since the last change to any user row; the whole cache empties when one changes.
+#[derive(Default)]
+pub struct UserCache {
+    epoch: u64,
+    users: HashMap<String, (String, u8)>,
+}
+
+/// The caller's username and level, from memory unless a user row was written since they were read (the store's
+/// user epoch). Every request needs them; reading the row from disk costs more than the rest of the session check,
+/// and a change to any user (level, deletion, ...) is seen by the next request.
+pub fn caller_user(db: &Db, id: &str) -> ApiResult<Option<(String, u8)>> {
+    let epoch = db.store.user_epoch();
+    {
+        let c = db.user_cache.read().unwrap();
+        if c.epoch == epoch {
+            if let Some(v) = c.users.get(id) {
+                return Ok(Some(v.clone()));
+            }
+        }
+    }
+    let user = get_user(db, id)?;
+    let mut c = db.user_cache.write().unwrap();
+    if c.epoch < epoch {
+        // a user row changed since these were read: drop them all
+        c.users.clear();
+        c.epoch = epoch;
+    }
+    // kept only under the epoch read before the disk read, so a row written meanwhile is never kept
+    if c.epoch == epoch {
+        match &user {
+            Some(u) => {
+                c.users.insert(id.to_string(), (u.username.clone(), u.level));
+            }
+            None => {
+                c.users.remove(id);
+            }
+        }
+    }
+    Ok(user.map(|u| (u.username, u.level)))
+}
+
 pub fn get_user(db: &Db, id: &str) -> ApiResult<Option<User>> {
     Ok(db.store.get(CF_USR, &ukey(id))?.and_then(|v| serde_json::from_slice(&v).ok()))
 }
@@ -141,6 +183,7 @@ pub fn put_user(b: &mut Batch, u: &User) {
 }
 
 pub fn put_user_from(b: &mut Batch, old: Option<&User>, u: &User) {
+    b.touch_users();
     b.put(CF_USR, &ukey(&u.user_id), &serde_json::to_vec(u).unwrap());
     b.put(CF_USR, &nkey(&u.username), u.user_id.as_bytes());
     let new = user_keys(u);
@@ -340,6 +383,7 @@ pub fn set_level(db: &Db, who: &str, level: u8) -> ApiResult<User> {
 pub fn delete_user(db: &Db, who: &str) -> ApiResult<User> {
     let u = find_user(db, who)?;
     let mut b = Batch::new(&db.store);
+    b.touch_users();
     b.delete(CF_USR, &ukey(&u.user_id));
     b.delete(CF_USR, &nkey(&u.username));
     remove_user_keys(&mut b, &u);
@@ -377,7 +421,7 @@ pub fn load_sessions(db: &Db) -> ApiResult<()> {
 }
 
 fn idle_ms(db: &Db) -> u64 {
-    db.cfg().session_idle_hours.max(1) * 3_600_000
+    db.session_idle_hours().max(1) * 3_600_000
 }
 
 /// Bearer token -> user id, refreshing the idle timer.

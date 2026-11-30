@@ -32,6 +32,9 @@ pub struct Store {
     pub db: DB,
     _cache: Cache,
     pub outbox: Outbox,
+    /// Moves forward after every write that changed a user row (see Batch::touch_users): what is kept in memory
+    /// about users (users::caller_user) is used only while it has not moved.
+    user_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// Bookkeeping for the outbox (CF_EVT), whose keys are sequence numbers.
@@ -149,13 +152,18 @@ impl Store {
         }
         it.status().map_err(|e| format!("Could not read the outbox at {}: {e}", path.display()))?;
         drop(it);
-        Ok(Store { db, _cache: cache, outbox: Outbox::new(last, stored) })
+        Ok(Store { db, _cache: cache, outbox: Outbox::new(last, stored), user_epoch: std::sync::atomic::AtomicU64::new(0) })
     }
 
     /// Writes every column family's memory table to disk, so the next start has no log to replay.
     pub fn flush_all(&self) -> ApiResult<()> {
         let cfs: Vec<&ColumnFamily> = ALL_CFS.iter().map(|n| self.cf(n)).collect();
         Ok(self.db.flush_cfs_opt(&cfs, &rocksdb::FlushOptions::default())?)
+    }
+
+    /// See `user_epoch`: read it before reading a user row from disk.
+    pub fn user_epoch(&self) -> u64 {
+        self.user_epoch.load(Ordering::SeqCst)
     }
 
     pub fn cf(&self, name: &str) -> &ColumnFamily {
@@ -248,11 +256,17 @@ pub struct Batch<'a> {
     /// outbox events this batch adds (sequence numbers in flight) and removes
     evt_added: Vec<u64>,
     evt_removed: i64,
+    /// the batch writes or deletes a user row: the user epoch moves once it is written
+    touches_users: bool,
 }
 
 impl<'a> Batch<'a> {
     pub fn new(store: &'a Store) -> Self {
-        Batch { store, wb: WriteBatch::default(), evt_added: Vec::new(), evt_removed: 0 }
+        Batch { store, wb: WriteBatch::default(), evt_added: Vec::new(), evt_removed: 0, touches_users: false }
+    }
+    /// Marks the batch as changing a user row (every write of a user row goes through this).
+    pub fn touch_users(&mut self) {
+        self.touches_users = true;
     }
     /// Adds an event to the outbox under the next sequence number.
     pub fn add_event(&mut self, v: &[u8]) {
@@ -280,6 +294,10 @@ impl<'a> Batch<'a> {
         self.store.outbox.settle(&added, r.is_ok());
         if r.is_ok() {
             self.store.outbox.stored.fetch_sub(self.evt_removed, Ordering::SeqCst);
+            // after the write, never before: a reader that read the old row meanwhile then sees the epoch moved
+            if self.touches_users {
+                self.store.user_epoch.fetch_add(1, Ordering::SeqCst);
+            }
         }
         r
     }

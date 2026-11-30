@@ -35,12 +35,48 @@ pub const S_INI_REV: u8 = b'n';
 pub const RECORD_ID_LEN: usize = 16;
 
 /// An index value: boolean, number or string.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Val {
     Bool(bool),
     Num(f64),
     Str(String),
+}
+
+// Read by the value's own type, which is what `#[serde(untagged)]` decided too (a boolean, any number as f64, a
+// string), without its buffering and trying each variant in turn: every record read decodes these.
+impl<'de> Deserialize<'de> for Val {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Val;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a boolean, number or string")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Val, E> {
+                Ok(Val::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Val, E> {
+                Ok(Val::Num(v as f64))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Val, E> {
+                Ok(Val::Num(v as f64))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Val, E> {
+                Ok(Val::Num(v))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Val, E> {
+                Ok(Val::Str(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Val, E> {
+                Ok(Val::Str(v))
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Val, E> {
+                std::str::from_utf8(v).map(|s| Val::Str(s.to_string())).map_err(|_| E::custom("data did not match any variant of untagged enum Val"))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 impl Val {
