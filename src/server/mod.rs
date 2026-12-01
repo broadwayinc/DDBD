@@ -79,8 +79,17 @@ pub fn log_since(after: u64) -> (u64, Vec<(u64, String)>) {
 
 /// HH:MM:SS in local time.
 pub fn clock() -> String {
+    // The text changes once a second; each thread keeps the last one, so a busy server works out the local time
+    // (localtime_r, which reads the time zone) once a second per thread, not once per log line.
+    thread_local!(static LAST: std::cell::RefCell<(libc::time_t, String)> = const { std::cell::RefCell::new((0, String::new())) });
     let t = unsafe { libc::time(std::ptr::null_mut()) };
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0 != t || last.1.is_empty() {
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe { libc::localtime_r(&t, &mut tm) };
+            *last = (t, format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec));
+        }
+        last.1.clone()
+    })
 }

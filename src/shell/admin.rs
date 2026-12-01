@@ -42,6 +42,7 @@ const HELP: &str = "Admin commands:
   indexes COLLECTION [--order BY] [--desc] | tags COLLECTION | uniques [>= text | <= text]
   agents [--user NAME] | agent revoke KEY_ID
   status | settings | backup DIR | rebuild-loose | secret rotate
+  compact                                      rewrite the data files into one sorted run (after a large import)
   web-password [--password P]                  turn on the web admin UI (or change its password)
   web-password off                             turn the web admin UI off and sign out its sessions
   export FILE [--collection C] [--user NAME] | import FILE [--skip-existing | --replace]
@@ -335,6 +336,12 @@ fn exec(a: &mut Admin, words: &[String]) -> Result<(), String> {
             }
             let v = a.call(json!({"cmd": "secret_rotate"}))?;
             println!("{}", v["message"].as_str().unwrap_or(""));
+        }
+        ["compact"] => {
+            println!("Compacting: every table is rewritten; this takes about 20 seconds per million records on a small server.");
+            let v = a.call(json!({"cmd": "compact"}))?;
+            let mb = |k: &str| v[k].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+            println!("Compacted in {:.0} s: the data files went from {:.1} MB to {:.1} MB.", v["seconds"].as_f64().unwrap_or(0.0), mb("bytes_before"), mb("bytes_after"));
         }
         ["rebuild-loose"] => {
             let v = a.call(json!({"cmd": "rebuild_loose"}))?;

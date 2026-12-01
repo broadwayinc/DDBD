@@ -2,7 +2,9 @@
 
 use crate::codec::body::{Meta, Restriction};
 use crate::codec::keys::Val;
+use crate::codec::meta_ref::{AgentRef, MetaRef, ValRef};
 use crate::error::{ApiError, ApiResult};
+#[cfg(test)]
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -98,8 +100,10 @@ struct IndexOut<'a> {
 
 /// An index value written as `Val::to_json` would give it (whole numbers below 2^53 as integers), without building
 /// a JSON value first.
+#[cfg(test)]
 struct ValOut<'a>(&'a Val);
 
+#[cfg(test)]
 impl Serialize for ValOut<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self.0 {
@@ -148,14 +152,6 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 }
 
 #[inline]
-fn put_opt_str(out: &mut Vec<u8>, s: &Option<String>) {
-    match s {
-        Some(s) => put_str(out, s),
-        None => out.extend_from_slice(b"null"),
-    }
-}
-
-#[inline]
 fn put_bool(out: &mut Vec<u8>, b: bool) {
     out.extend_from_slice(if b { b"true" } else { b"false" });
 }
@@ -165,33 +161,193 @@ fn put_u64(out: &mut Vec<u8>, n: u64) {
     serde_json::to_writer(&mut *out, &n).expect("a number encodes");
 }
 
-/// An index value, as `ValOut` serializes it.
-fn put_val(out: &mut Vec<u8>, v: &Val) {
+/// An index value, as `ValOut` serializes it (whole numbers below 2^53 as integers, other finite numbers as they
+/// are, the rest null).
+fn put_val(out: &mut Vec<u8>, v: ValRef) {
     match v {
-        Val::Str(t) => put_str(out, t),
-        _ => serde_json::to_writer(&mut *out, &ValOut(v)).expect("a value encodes"),
+        ValRef::Str(t) => put_str(out, t),
+        ValRef::Bool(b) => put_bool(out, b),
+        ValRef::Num(n) if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 => {
+            serde_json::to_writer(&mut *out, &(n as i64)).expect("a number encodes")
+        }
+        ValRef::Num(n) if n.is_finite() => serde_json::to_writer(&mut *out, &n).expect("a number encodes"),
+        ValRef::Num(_) => out.extend_from_slice(b"null"),
     }
 }
 
-fn put_opt_val(out: &mut Vec<u8>, v: &Option<Val>) {
+fn put_opt_val(out: &mut Vec<u8>, v: Option<ValRef>) {
     match v {
         Some(v) => put_val(out, v),
         None => out.extend_from_slice(b"null"),
     }
 }
 
+fn put_opt(out: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(s) => put_str(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+/// What `write_record_json` reads from a record's meta: the stored `Meta`, or the same meta read in place
+/// (`meta_ref::MetaRef`, for answers that check no access).
+pub trait RecordView {
+    fn agent(&self) -> Option<AgentRef<'_>>;
+    fn level(&self) -> &str;
+    fn collection(&self) -> &str;
+    /// feed_referencing_records, is_subscription_record, notify_referencing_records, notify_subscribers, upload_to_feed
+    fn sub(&self) -> [bool; 5];
+    fn index(&self) -> impl Iterator<Item = (&str, ValRef<'_>)>;
+    fn ip(&self) -> &str;
+    fn readonly(&self) -> bool;
+    fn reference(&self) -> Option<&str>;
+    fn referenced_count(&self) -> u64;
+    /// allow_granted_to_grant_others, can_modify_referencing_records, can_remove_referencing_records,
+    /// only_granted_can_reference, prevent_multiple_referencing
+    fn source_flags(&self) -> [bool; 5];
+    /// (condition, name, range, value)
+    fn restrictions(&self) -> impl Iterator<Item = (Option<&str>, &str, Option<ValRef<'_>>, Option<ValRef<'_>>)>;
+    fn referencing_limit(&self) -> Option<u64>;
+    fn tags(&self) -> impl Iterator<Item = &str>;
+    fn unique_id(&self) -> Option<&str>;
+    fn updated(&self) -> u64;
+    fn updated_by(&self) -> Option<&str>;
+    fn uploaded(&self) -> u64;
+    fn user_id(&self) -> &str;
+}
+
+impl RecordView for Meta {
+    fn agent(&self) -> Option<AgentRef<'_>> {
+        self.agent.as_ref().map(|a| match a {
+            crate::codec::body::AgentTag::Key { key_id, name } => AgentRef::Key { key_id, name },
+            crate::codec::body::AgentTag::Name(n) => AgentRef::Name(n),
+        })
+    }
+    fn level(&self) -> &str {
+        &self.level
+    }
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+    fn sub(&self) -> [bool; 5] {
+        let s = &self.sub;
+        [s.feed_referencing_records, s.is_subscription_record, s.notify_referencing_records, s.notify_subscribers, s.upload_to_feed]
+    }
+    fn index(&self) -> impl Iterator<Item = (&str, ValRef<'_>)> {
+        self.index.iter().map(|(n, v)| (n.as_str(), ValRef::of(v)))
+    }
+    fn ip(&self) -> &str {
+        &self.ip
+    }
+    fn readonly(&self) -> bool {
+        self.readonly
+    }
+    fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+    fn referenced_count(&self) -> u64 {
+        self.referenced_count
+    }
+    fn source_flags(&self) -> [bool; 5] {
+        let s = &self.source;
+        [s.allow_granted_to_grant_others, s.can_modify_referencing_records, s.can_remove_referencing_records, s.only_granted_can_reference, s.prevent_multiple_referencing]
+    }
+    fn restrictions(&self) -> impl Iterator<Item = (Option<&str>, &str, Option<ValRef<'_>>, Option<ValRef<'_>>)> {
+        self.source.referencing_index_restrictions.iter().map(|r| (r.condition.as_deref(), r.name.as_str(), r.range.as_ref().map(ValRef::of), r.value.as_ref().map(ValRef::of)))
+    }
+    fn referencing_limit(&self) -> Option<u64> {
+        self.source.referencing_limit
+    }
+    fn tags(&self) -> impl Iterator<Item = &str> {
+        self.tags.iter().map(String::as_str)
+    }
+    fn unique_id(&self) -> Option<&str> {
+        self.unique_id.as_deref()
+    }
+    fn updated(&self) -> u64 {
+        self.updated
+    }
+    fn updated_by(&self) -> Option<&str> {
+        self.updated_by.as_deref()
+    }
+    fn uploaded(&self) -> u64 {
+        self.uploaded
+    }
+    fn user_id(&self) -> &str {
+        &self.user_id
+    }
+}
+
+impl RecordView for MetaRef<'_> {
+    fn agent(&self) -> Option<AgentRef<'_>> {
+        self.agent
+    }
+    fn level(&self) -> &str {
+        self.level
+    }
+    fn collection(&self) -> &str {
+        self.collection
+    }
+    fn sub(&self) -> [bool; 5] {
+        let s = &self.sub;
+        [s.feed_referencing_records, s.is_subscription_record, s.notify_referencing_records, s.notify_subscribers, s.upload_to_feed]
+    }
+    fn index(&self) -> impl Iterator<Item = (&str, ValRef<'_>)> {
+        self.index.iter().map(|(n, v)| (*n, *v))
+    }
+    fn ip(&self) -> &str {
+        self.ip
+    }
+    fn readonly(&self) -> bool {
+        self.readonly
+    }
+    fn reference(&self) -> Option<&str> {
+        self.reference
+    }
+    fn referenced_count(&self) -> u64 {
+        self.referenced_count
+    }
+    fn source_flags(&self) -> [bool; 5] {
+        let s = &self.source;
+        [s.allow_granted_to_grant_others, s.can_modify_referencing_records, s.can_remove_referencing_records, s.only_granted_can_reference, s.prevent_multiple_referencing]
+    }
+    fn restrictions(&self) -> impl Iterator<Item = (Option<&str>, &str, Option<ValRef<'_>>, Option<ValRef<'_>>)> {
+        self.source.referencing_index_restrictions.iter().map(|r| (r.condition, r.name, r.range, r.value))
+    }
+    fn referencing_limit(&self) -> Option<u64> {
+        self.source.referencing_limit
+    }
+    fn tags(&self) -> impl Iterator<Item = &str> {
+        self.tags.iter().copied()
+    }
+    fn unique_id(&self) -> Option<&str> {
+        self.unique_id
+    }
+    fn updated(&self) -> u64 {
+        self.updated
+    }
+    fn updated_by(&self) -> Option<&str> {
+        self.updated_by
+    }
+    fn uploaded(&self) -> u64 {
+        self.uploaded
+    }
+    fn user_id(&self) -> &str {
+        self.user_id
+    }
+}
+
 /// Appends the record's JSON text (the same text `record_json` serializes to) to `out`. Written field by field, with
-/// the keys as fixed text, in the order and form serde_json gives `RecordOut` (the test below holds the two equal).
+/// the keys as fixed text, in the order and form serde_json gives `RecordOut` (the tests below hold the two equal).
 /// The data is DDBD's own compact JSON (written with serde_json when the record was saved), so it is copied, not
 /// parsed again.
-pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &Meta, data: &[u8]) {
-    use crate::codec::body::AgentTag;
+pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &impl RecordView, data: &[u8]) {
     out.reserve(640 + data.len());
     out.extend_from_slice(b"{\"agent\":");
-    match &m.agent {
+    match m.agent() {
         None => out.extend_from_slice(b"null"),
-        Some(AgentTag::Name(n)) => put_str(out, n),
-        Some(AgentTag::Key { key_id, name }) => {
+        Some(AgentRef::Name(n)) => put_str(out, n),
+        Some(AgentRef::Key { key_id, name }) => {
             out.extend_from_slice(b"{\"key_id\":");
             put_str(out, key_id);
             out.extend_from_slice(b",\"name\":");
@@ -200,23 +356,24 @@ pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &Meta, data: &[u8]) {
         }
     }
     out.extend_from_slice(b",\"collection\":{\"access_level\":");
-    put_str(out, &m.level);
+    put_str(out, m.level());
     out.extend_from_slice(b",\"name\":");
-    put_str(out, &m.collection);
+    put_str(out, m.collection());
+    let [feed, is_sub, notify_ref, notify_subs, to_feed] = m.sub();
     out.extend_from_slice(b",\"subscription\":{\"feed_referencing_records\":");
-    put_bool(out, m.sub.feed_referencing_records);
+    put_bool(out, feed);
     out.extend_from_slice(b",\"is_subscription_record\":");
-    put_bool(out, m.sub.is_subscription_record);
+    put_bool(out, is_sub);
     out.extend_from_slice(b",\"notify_referencing_records\":");
-    put_bool(out, m.sub.notify_referencing_records);
+    put_bool(out, notify_ref);
     out.extend_from_slice(b",\"notify_subscribers\":");
-    put_bool(out, m.sub.notify_subscribers);
+    put_bool(out, notify_subs);
     out.extend_from_slice(b",\"upload_to_feed\":");
-    put_bool(out, m.sub.upload_to_feed);
+    put_bool(out, to_feed);
     out.extend_from_slice(b"}},\"data\":");
     out.extend_from_slice(if data.is_empty() { b"null" } else { data });
     out.extend_from_slice(b",\"index\":[");
-    for (i, (n, v)) in m.index.iter().enumerate() {
+    for (i, (n, v)) in m.index().enumerate() {
         if i > 0 {
             out.push(b',');
         }
@@ -227,63 +384,63 @@ pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &Meta, data: &[u8]) {
         out.push(b'}');
     }
     out.extend_from_slice(b"],\"ip\":");
-    put_str(out, &m.ip);
+    put_str(out, m.ip());
     out.extend_from_slice(b",\"readonly\":");
-    put_bool(out, m.readonly);
+    put_bool(out, m.readonly());
     out.extend_from_slice(b",\"record_id\":");
     put_str(out, id);
     out.extend_from_slice(b",\"reference\":");
-    put_opt_str(out, &m.reference);
+    put_opt(out, m.reference());
     out.extend_from_slice(b",\"referenced_count\":");
-    put_u64(out, m.referenced_count);
-    let s = &m.source;
+    put_u64(out, m.referenced_count());
+    let [grant_others, can_modify, can_remove, only_granted, prevent_multiple] = m.source_flags();
     out.extend_from_slice(b",\"source\":{\"allow_granted_to_grant_others\":");
-    put_bool(out, s.allow_granted_to_grant_others);
+    put_bool(out, grant_others);
     out.extend_from_slice(b",\"can_modify_referencing_records\":");
-    put_bool(out, s.can_modify_referencing_records);
+    put_bool(out, can_modify);
     out.extend_from_slice(b",\"can_remove_referencing_records\":");
-    put_bool(out, s.can_remove_referencing_records);
+    put_bool(out, can_remove);
     out.extend_from_slice(b",\"only_granted_can_reference\":");
-    put_bool(out, s.only_granted_can_reference);
+    put_bool(out, only_granted);
     out.extend_from_slice(b",\"prevent_multiple_referencing\":");
-    put_bool(out, s.prevent_multiple_referencing);
+    put_bool(out, prevent_multiple);
     out.extend_from_slice(b",\"referencing_index_restrictions\":[");
-    for (i, r) in s.referencing_index_restrictions.iter().enumerate() {
+    for (i, (condition, name, range, value)) in m.restrictions().enumerate() {
         if i > 0 {
             out.push(b',');
         }
         out.extend_from_slice(b"{\"condition\":");
-        put_opt_str(out, &r.condition);
+        put_opt(out, condition);
         out.extend_from_slice(b",\"name\":");
-        put_str(out, &r.name);
+        put_str(out, name);
         out.extend_from_slice(b",\"range\":");
-        put_opt_val(out, &r.range);
+        put_opt_val(out, range);
         out.extend_from_slice(b",\"value\":");
-        put_opt_val(out, &r.value);
+        put_opt_val(out, value);
         out.push(b'}');
     }
     out.extend_from_slice(b"],\"referencing_limit\":");
-    match s.referencing_limit {
+    match m.referencing_limit() {
         Some(n) => put_u64(out, n),
         None => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b"},\"tags\":[");
-    for (i, t) in m.tags.iter().enumerate() {
+    for (i, t) in m.tags().enumerate() {
         if i > 0 {
             out.push(b',');
         }
         put_str(out, t);
     }
     out.extend_from_slice(b"],\"unique_id\":");
-    put_opt_str(out, &m.unique_id);
+    put_opt(out, m.unique_id());
     out.extend_from_slice(b",\"updated\":");
-    put_u64(out, m.updated);
+    put_u64(out, m.updated());
     out.extend_from_slice(b",\"updated_by\":");
-    put_opt_str(out, &m.updated_by);
+    put_opt(out, m.updated_by());
     out.extend_from_slice(b",\"uploaded\":");
-    put_u64(out, m.uploaded);
+    put_u64(out, m.uploaded());
     out.extend_from_slice(b",\"user_id\":");
-    put_str(out, &m.user_id);
+    put_str(out, m.user_id());
     out.push(b'}');
 }
 
@@ -589,6 +746,170 @@ mod writer_tests {
             }
         }
         assert!(n > 100);
+    }
+
+    #[test]
+    fn meta_read_in_place_writes_the_same_answer() {
+        let datas: [&[u8]; 3] = [b"", b"null", b"{\"a\":1,\"b\":[true,null,\"x\\\"y\"]}"];
+        let mut n = 0;
+        for mut m in metas() {
+            for note in [None, Some(crate::codec::body::Notification { title: "t \"x\"".into(), body: "한글".into() })] {
+                m.notification = note;
+                m.referenced_count_indexed = 7;
+                for d in datas {
+                    let stored = crate::codec::body::encode(&m, d);
+                    let (owned, od) = crate::codec::body::decode(&stored).expect("decodes");
+                    let (borrowed, bd) = crate::codec::meta_ref::decode_ref(&stored).expect("reads in place");
+                    assert_eq!(od, bd);
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    write_record_json(&mut a, "VcUS8hpq9y9TN5sf", &owned, od);
+                    write_record_json(&mut b, "VcUS8hpq9y9TN5sf", &borrowed, bd);
+                    assert_eq!(String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 40);
+    }
+
+    #[test]
+    fn meta_read_in_place_refuses_what_decode_refuses() {
+        // a meta missing a required field, or with a wrong type, is read by neither
+        for bad in [
+            serde_json::json!({"user_id": "u"}),
+            serde_json::json!({"user_id": 5, "collection": "c"}),
+        ] {
+            let m = rmp_serde::to_vec_named(&bad).unwrap();
+            let mut stored = (m.len() as u32).to_be_bytes().to_vec();
+            stored.extend_from_slice(&m);
+            assert!(crate::codec::body::decode(&stored).is_none());
+            assert!(crate::codec::meta_ref::decode_ref(&stored).is_none());
+        }
+        assert!(crate::codec::meta_ref::decode_ref(b"\x00\x00").is_none());
+    }
+
+    /// A hand-made MessagePack meta, for encodings `to_vec_named` does not write but `Meta`'s decoder takes.
+    struct Mp(Vec<u8>);
+    impl Mp {
+        fn map(&mut self, n: u8) -> &mut Self {
+            // a fixmap holds up to 15 entries; past that, map 16
+            if n < 16 {
+                self.0.push(0x80 | n);
+            } else {
+                self.0.extend_from_slice(&[0xde, 0, n]);
+            }
+            self
+        }
+        fn arr(&mut self, n: u8) -> &mut Self {
+            assert!(n < 16);
+            self.0.push(0x90 | n);
+            self
+        }
+        fn s(&mut self, t: &str) -> &mut Self {
+            self.0.push(0xd9);
+            self.0.push(t.len() as u8);
+            self.0.extend_from_slice(t.as_bytes());
+            self
+        }
+        fn bin(&mut self, t: &str) -> &mut Self {
+            self.0.push(0xc4);
+            self.0.push(t.len() as u8);
+            self.0.extend_from_slice(t.as_bytes());
+            self
+        }
+        fn raw(&mut self, b: &[u8]) -> &mut Self {
+            self.0.extend_from_slice(b);
+            self
+        }
+        fn stored(&self) -> Vec<u8> {
+            let mut out = (self.0.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(&self.0);
+            out.extend_from_slice(b"{\"x\":1}");
+            out
+        }
+    }
+
+    /// 17 entries after `user_id`: the required fields, with text stored as bin, numbers as ints and f32, and unknown
+    /// fields.
+    fn odd_meta(m: &mut Mp, extra: impl Fn(&mut Mp)) {
+        m.s("agent").map(2).bin("key_id").s("k1").s("name").bin("bot \"1\"");
+        m.s("collection").bin("items").s("level").s("00");
+        m.s("sub").map(2).s("upload_to_feed").raw(&[0xc3]).s("zzz").arr(2).raw(&[0x01, 0xc0]);
+        m.s("index").arr(5);
+        m.arr(2).s("a").raw(&[0x05]); // positive fixint
+        m.arr(2).s("b").raw(&[0xd0, 0xfb]); // int8 -5
+        m.arr(2).s("c").raw(&[0xca, 0x3f, 0xc0, 0x00, 0x00]); // f32 1.5
+        m.arr(2).s("d").raw(&[0xcf, 0, 0x20, 0, 0, 0, 0, 0, 1]); // u64 above 2^53
+        m.arr(2).bin("e").bin("text \u{1} 한글");
+        m.s("tags").arr(2).s("A").bin("B");
+        m.s("reference").raw(&[0xc0]).s("unique_id").bin("u-1");
+        m.s("source").map(3).s("referencing_limit").raw(&[0xcd, 0x01, 0x00]).s("referencing_index_restrictions").arr(1);
+        m.map(3).bin("name").s("r").s("value").raw(&[0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).s("condition").raw(&[0xc0]);
+        m.s("unknown_source_key").map(1).s("q").arr(0);
+        m.s("readonly").raw(&[0xc2]).s("uploaded").raw(&[0xce, 0x6b, 0x0d, 0x8f, 0x00]).s("updated").raw(&[0xd2, 0, 0, 0, 7]);
+        m.s("referenced_count").raw(&[0x00]).s("referenced_count_indexed").raw(&[0x00]);
+        m.s("ip").bin("127.0.0.1").s("notification").map(2).s("title").s("t").s("body").bin("b");
+        m.s("some_future_field").map(1).s("x").raw(&[0xcb, 0x40, 0x09, 0x21, 0xfb, 0x54, 0x44, 0x2d, 0x18]);
+        extra(m);
+    }
+
+    #[test]
+    fn meta_read_in_place_takes_what_decode_takes() {
+        // 19 entries: user_id, the 17 in odd_meta, and one more from `extra`
+        let mut m = Mp(vec![]);
+        m.map(19).s("user_id").s("u1");
+        odd_meta(&mut m, |m| {
+            m.s("updated_by").raw(&[0xc0]);
+        });
+        let stored = m.stored();
+        let (owned, od) = crate::codec::body::decode(&stored).expect("Meta's decoder takes it");
+        let (borrowed, bd) = crate::codec::meta_ref::decode_ref(&stored).expect("read in place too");
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        write_record_json(&mut a, "id1", &owned, od);
+        write_record_json(&mut b, "id1", &borrowed, bd);
+        assert_eq!(String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
+    }
+
+    #[test]
+    fn meta_read_in_place_gives_up_on_the_rest() {
+        // a repeated field
+        let mut m = Mp(vec![]);
+        m.map(19).s("user_id").s("u1");
+        odd_meta(&mut m, |m| {
+            m.s("user_id").s("u2");
+        });
+        assert!(crate::codec::meta_ref::decode_ref(&m.stored()).is_none());
+        // a required field missing (17 entries, no updated_by: fine; drop ip instead)
+        let mut m = Mp(vec![]);
+        m.map(1).s("ip").s("x");
+        assert!(crate::codec::meta_ref::decode_ref(&m.stored()).is_none());
+        assert!(crate::codec::body::decode(&m.stored()).is_none());
+        // the struct as an array, and an extension type in an unknown field
+        let mut m = Mp(vec![]);
+        m.arr(1).s("u1");
+        assert!(crate::codec::meta_ref::decode_ref(&m.stored()).is_none());
+        let mut m = Mp(vec![]);
+        m.map(19).s("user_id").s("u1");
+        odd_meta(&mut m, |m| {
+            m.s("ext").raw(&[0xd4, 0x01, 0x02]);
+        });
+        assert!(crate::codec::meta_ref::decode_ref(&m.stored()).is_none());
+        // a negative number where a count belongs, and a bin agent name (AgentTag takes a text only)
+        let ok = crate::codec::body::encode(&crate::codec::body::Meta::default(), b"null");
+        assert!(crate::codec::meta_ref::decode_ref(&ok).is_some());
+        let mut m = Mp(vec![]);
+        m.map(19).s("user_id").s("u1");
+        odd_meta(&mut m, |m| {
+            m.s("x").raw(&[0x00]);
+        });
+        let mut bad = m.0.clone();
+        let rc = b"\xd9\x10referenced_count\x00";
+        let pos = bad.windows(rc.len()).position(|w| w == rc).expect("referenced_count is there");
+        bad[pos + rc.len() - 1] = 0xff; // -1
+        let mut stored = (bad.len() as u32).to_be_bytes().to_vec();
+        stored.extend_from_slice(&bad);
+        assert!(crate::codec::body::decode(&stored).is_none());
+        assert!(crate::codec::meta_ref::decode_ref(&stored).is_none());
     }
 
     #[test]

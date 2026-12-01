@@ -238,7 +238,7 @@ pub fn record_from_bytes(id: &str, bytes: &[u8]) -> Option<(Meta, Value)> {
 
 /// getRecords, answered as a JSON value (for the admin socket and deleteRecords by query).
 pub fn get_records(db: &Db, c: &Caller, body: &Value) -> ApiResult<Value> {
-    let (list, cursor, end) = get_records_with(db, c, body, false, &mut |id, m, data| super::json::record_json(id, m, data))?;
+    let (list, cursor, end) = get_records_with(db, c, body, false, &mut |id, m, data| super::json::record_json(id, m, data), None)?;
     Ok(page(list, cursor, end))
 }
 
@@ -261,17 +261,35 @@ pub fn get_records_public_bytes(db: &Db, body: &Value) -> ApiResult<Vec<u8>> {
     records_bytes(db, &Caller::public(), body, true)
 }
 
-/// getRecords as JSON text: every record written straight into one buffer, then the page around them.
+/// getRecords as JSON text: every record written straight into one buffer, then the page around them. A public query
+/// reads each record's meta in place (meta_ref), as it only writes it into the answer.
 fn records_bytes(db: &Db, c: &Caller, body: &Value, public: bool) -> ApiResult<Vec<u8>> {
-    let mut items: Vec<u8> = Vec::with_capacity(64 * 1024);
-    let (_, cursor, end) = get_records_with(db, c, body, public, &mut |id, m, data| {
-        if !items.is_empty() {
-            items.push(b',');
+    let items = std::cell::RefCell::new(Vec::<u8>::with_capacity(64 * 1024));
+    let mut render = |id: &str, m: &Meta, data: &[u8]| {
+        let mut out = items.borrow_mut();
+        if !out.is_empty() {
+            out.push(b',');
         }
-        super::json::write_record_json(&mut items, id, m, data);
-    })?;
-    Ok(super::json::page_bytes_joined(&items, cursor, end))
+        super::json::write_record_json(&mut out, id, m, data);
+    };
+    let mut in_place = |id: &str, bytes: &[u8]| -> Option<()> {
+        let (m, data) = crate::codec::meta_ref::decode_ref(bytes)?;
+        let mut out = items.borrow_mut();
+        if !out.is_empty() {
+            out.push(b',');
+        }
+        super::json::write_record_json(&mut out, id, &m, data);
+        Some(())
+    };
+    let raw: Option<&mut Raw<()>> = if public { Some(&mut in_place) } else { None };
+    let (_, cursor, end) = get_records_with(db, c, body, public, &mut render, raw)?;
+    let page = super::json::page_bytes_joined(&items.borrow(), cursor, end);
+    Ok(page)
 }
+
+/// Renders a record from its stored bytes alone (no decoded `Meta`), for a query that checks no access; `None` when
+/// it cannot, and the record is then decoded and rendered as usual.
+type Raw<'r, T> = dyn FnMut(&str, &[u8]) -> Option<T> + 'r;
 
 /// getRecords, answered as JSON text (the HTTP API): the same answer as `get_records`, written straight
 /// from the stored records without building a JSON tree.
@@ -284,7 +302,7 @@ type Page<T> = (Vec<T>, Option<Vec<u8>>, bool);
 /// The query itself; `render` turns each readable record into the answer's form. `public`: a query for public
 /// records with nobody signed in (is_public_query); the records are not checked one by one, so it is refused unless
 /// the scope is exactly the collection's level-00 range.
-fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, public: bool, render: &mut impl FnMut(&str, &Meta, &[u8]) -> T) -> ApiResult<Page<T>> {
+fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, public: bool, render: &mut impl FnMut(&str, &Meta, &[u8]) -> T, raw: Option<&mut Raw<T>>) -> ApiResult<Page<T>> {
     let q = super::json::query_ref(body, true)?;
     let qo = q.as_object().ok_or_else(|| ApiError::invalid("query must be an object."))?;
     only_keys(qo, "query", &["record_id", "unique_id", "collection", "index", "tag", "reference", "private_key"])?;
@@ -472,6 +490,7 @@ fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, public: bool, render: 
             f.ascending,
             f.limit,
             f.start_key.as_deref(),
+            None,
             |id, m| {
                 // a tag is not part of the refby key: it is the one condition checked on the record
                 if !tag.is_empty() && !m.tags.iter().any(|t| t == &tag) {
@@ -523,8 +542,10 @@ fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, public: bool, render: 
     };
 
     let bases: Vec<Vec<u8>> = scopes.iter().map(|s| s.bytes()).collect();
-    // public: every record of the level-00 range may be read by anyone (checked above), so none is checked again
-    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), |id, m| if public { Ok(true) } else { can_read(db, c, id, m, private_key) }, render)
+    // public: every record of the level-00 range may be read by anyone (checked above), so none is checked again, and
+    // without a dedup step (which reads the meta) a record can be rendered from its bytes alone
+    let raw = if public && plan.dedup.is_none() { raw } else { None };
+    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), raw, |id, m| if public { Ok(true) } else { can_read(db, c, id, m, private_key) }, render)
 }
 
 /// Scans the ranges under every base key (a scope, or a refby range), merges them in order, and
@@ -537,6 +558,7 @@ fn run<T>(
     asc: bool,
     limit: usize,
     cursor: Option<&[u8]>,
+    mut raw: Option<&mut Raw<T>>,
     allow: impl Fn(&str, &Meta) -> ApiResult<bool>,
     render: &mut impl FnMut(&str, &Meta, &[u8]) -> T,
 ) -> ApiResult<Page<T>> {
@@ -633,6 +655,17 @@ fn run<T>(
         }
         for (i, ((suffix, id), b)) in cand.into_iter().zip(bodies.into_iter().map(|b| b.expect("every id was read"))).enumerate() {
             let Some(bytes) = b? else { continue };
+            if let Some(r) = raw.as_deref_mut() {
+                if let Some(t) = r(&id, &bytes) {
+                    out.push(t);
+                    last = Some(suffix);
+                    if out.len() >= limit {
+                        let end = exhausted && i == n - 1;
+                        return Ok((out, last, end));
+                    }
+                    continue;
+                }
+            }
             let Some((m, data)) = body::decode(&bytes) else { continue };
             if let Some(kind) = plan.dedup {
                 let sort_part = &suffix[..suffix.len() - RECORD_ID_LEN];

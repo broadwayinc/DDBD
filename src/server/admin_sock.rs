@@ -220,6 +220,11 @@ pub fn admin(db: &Db, v: &Value) -> ApiResult<Value> {
             Ok(json!({"message": "Made a new server secret. Every private access key given out before now no longer works."}))
         }
         "rebuild_loose" => rebuild_loose(db),
+        "compact" => {
+            let t = std::time::Instant::now();
+            let (before, after) = crate::store::compact_all(&db.store.db);
+            Ok(json!({"seconds": t.elapsed().as_secs_f64(), "bytes_before": before, "bytes_after": after}))
+        }
         "export" => transfer::export(db, s(v, "file")?, v.get("collection").and_then(Value::as_str), v.get("user").and_then(Value::as_str)),
         "import" => transfer::import(db, s(v, "file")?, v.get("replace").and_then(Value::as_bool).unwrap_or(false)),
         "ping" => Ok(json!("pong")),

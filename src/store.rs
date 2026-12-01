@@ -24,6 +24,27 @@ pub const CF_CAT: &str = "cat";
 pub const CF_EVT: &str = "evt";
 pub const CF_META: &str = "meta";
 
+/// Rewrites every table's files into the bottom level: what a compaction would do over time, at once. Run after a
+/// large import, so reads search one sorted run per table (and older files take the current settings, such as the
+/// block size). Returns the live data size before and after, in bytes.
+pub fn compact_all(db: &DB) -> (u64, u64) {
+    let size = || {
+        ALL_CFS
+            .iter()
+            .filter_map(|n| db.cf_handle(n))
+            .map(|cf| db.property_int_value_cf(&cf, "rocksdb.live-sst-files-size").ok().flatten().unwrap_or(0))
+            .sum::<u64>()
+    };
+    let before = size();
+    for n in ALL_CFS {
+        let Some(cf) = db.cf_handle(n) else { continue };
+        let mut co = rocksdb::CompactOptions::default();
+        co.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        db.compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &co);
+    }
+    (before, size())
+}
+
 pub const ALL_CFS: [&str; 12] = [
     CF_REC, CF_IX, CF_UNQ, CF_USR, CF_KEY, CF_ACC, CF_SUB, CF_FEED, CF_NTF, CF_CAT, CF_EVT, CF_META,
 ];
@@ -97,6 +118,11 @@ impl Store {
         bbo.set_block_cache(&cache);
         bbo.set_bloom_filter(10.0, false);
         bbo.set_cache_index_and_filter_blocks(true);
+        // 16 KB data blocks (RocksDB's default is 4 KB): each file's index has a quarter of the entries, so finding a
+        // record searches a smaller index that stays in the CPU cache, and the files compress better (about a quarter
+        // smaller). Measured with 1M records: 4 to 6% faster reads of 50 records, 25% less disk (0.4.5). It applies to
+        // files written from now on; files written before are read as they are, and every version reads both.
+        bbo.set_block_size(16 * 1024);
 
         let base = |blob: bool| {
             let mut o = Options::default();
