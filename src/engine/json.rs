@@ -341,12 +341,21 @@ impl RecordView for MetaRef<'_> {
 /// the keys as fixed text, in the order and form serde_json gives `RecordOut` (the tests below hold the two equal).
 /// The data is DDBD's own compact JSON (written with serde_json when the record was saved), so it is copied, not
 /// parsed again.
+#[cfg(test)]
 pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &impl RecordView, data: &[u8]) {
+    write_record(out, id, m, data, false);
+}
+
+/// `write_record_json`, or with `anonymous` the answer for a reader with no account (a public query sent without a
+/// token): the same fields, but `ip` is null and the agent that wrote the record is given by its name alone (the
+/// form records written before key ids were kept already have), without its key id.
+pub fn write_record(out: &mut Vec<u8>, id: &str, m: &impl RecordView, data: &[u8], anonymous: bool) {
     out.reserve(640 + data.len());
     out.extend_from_slice(b"{\"agent\":");
     match m.agent() {
         None => out.extend_from_slice(b"null"),
         Some(AgentRef::Name(n)) => put_str(out, n),
+        Some(AgentRef::Key { name, .. }) if anonymous => put_str(out, name),
         Some(AgentRef::Key { key_id, name }) => {
             out.extend_from_slice(b"{\"key_id\":");
             put_str(out, key_id);
@@ -384,7 +393,11 @@ pub fn write_record_json(out: &mut Vec<u8>, id: &str, m: &impl RecordView, data:
         out.push(b'}');
     }
     out.extend_from_slice(b"],\"ip\":");
-    put_str(out, m.ip());
+    if anonymous {
+        out.extend_from_slice(b"null");
+    } else {
+        put_str(out, m.ip());
+    }
     out.extend_from_slice(b",\"readonly\":");
     put_bool(out, m.readonly());
     out.extend_from_slice(b",\"record_id\":");
@@ -910,6 +923,22 @@ mod writer_tests {
         stored.extend_from_slice(&bad);
         assert!(crate::codec::body::decode(&stored).is_none());
         assert!(crate::codec::meta_ref::decode_ref(&stored).is_none());
+    }
+
+    #[test]
+    fn anonymous_answer_leaves_out_ip_and_key_id_only() {
+        for m in metas() {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            write_record_json(&mut a, "id1", &m, b"{\"x\":1}");
+            write_record(&mut b, "id1", &m, b"{\"x\":1}", true);
+            let mut want: Value = serde_json::from_slice(&a).unwrap();
+            want["ip"] = Value::Null;
+            if let Some(name) = want["agent"].get("name").cloned() {
+                want["agent"] = name;
+            }
+            let got: Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

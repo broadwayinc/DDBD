@@ -183,7 +183,11 @@ pub fn put_user(b: &mut Batch, u: &User) {
 }
 
 pub fn put_user_from(b: &mut Batch, old: Option<&User>, u: &User) {
-    b.touch_users();
+    // the caller cache keeps a user's username and level only: a change to anything else (the record and
+    // subscriber counters the worker moves after every write) leaves it as it is (0.4.6)
+    if old.is_none_or(|o| o.username != u.username || o.level != u.level) {
+        b.touch_users();
+    }
     b.put(CF_USR, &ukey(&u.user_id), &serde_json::to_vec(u).unwrap());
     b.put(CF_USR, &nkey(&u.username), u.user_id.as_bytes());
     let new = user_keys(u);

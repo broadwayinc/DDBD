@@ -351,8 +351,10 @@ async fn handle_request(srv: Arc<Server>, req: Request<Incoming>, peer: SocketAd
         };
     }
 
-    // a query for public records needs no session: no token is looked up, and no record is checked one by one
-    if method == "getRecords" && query::is_public_query(&body) {
+    // a query for public records sent without a token needs no session: none is looked up, and no record is checked
+    // one by one. With a token it is checked as that caller like any query (an agent key's limits apply, the
+    // session is kept alive, an ended session gets 401).
+    if method == "getRecords" && token.is_none() && query::is_public_query(&body) {
         let coll = collection_of(&body);
         let d2 = db.clone();
         let r = tokio::task::spawn_blocking(move || query::get_records_public_bytes(&d2, &body))

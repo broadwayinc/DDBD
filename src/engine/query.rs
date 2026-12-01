@@ -265,20 +265,25 @@ pub fn get_records_public_bytes(db: &Db, body: &Value) -> ApiResult<Vec<u8>> {
 /// reads each record's meta in place (meta_ref), as it only writes it into the answer.
 fn records_bytes(db: &Db, c: &Caller, body: &Value, public: bool) -> ApiResult<Vec<u8>> {
     let items = std::cell::RefCell::new(Vec::<u8>::with_capacity(64 * 1024));
+    // a public query is anonymous (it has no token): its answer leaves out the uploader's ip and agent key id
     let mut render = |id: &str, m: &Meta, data: &[u8]| {
         let mut out = items.borrow_mut();
         if !out.is_empty() {
             out.push(b',');
         }
-        super::json::write_record_json(&mut out, id, m, data);
+        super::json::write_record(&mut out, id, m, data, public);
     };
     let mut in_place = |id: &str, bytes: &[u8]| -> Option<()> {
         let (m, data) = crate::codec::meta_ref::decode_ref(bytes)?;
+        // anything but a public record is left to the check after the full decode
+        if m.level != "00" || m.sub.is_subscription_record {
+            return None;
+        }
         let mut out = items.borrow_mut();
         if !out.is_empty() {
             out.push(b',');
         }
-        super::json::write_record_json(&mut out, id, &m, data);
+        super::json::write_record(&mut out, id, &m, data, true);
         Some(())
     };
     let raw: Option<&mut Raw<()>> = if public { Some(&mut in_place) } else { None };
@@ -545,7 +550,16 @@ fn get_records_with<T>(db: &Db, c: &Caller, body: &Value, public: bool, render: 
     // public: every record of the level-00 range may be read by anyone (checked above), so none is checked again, and
     // without a dedup step (which reads the meta) a record can be rendered from its bytes alone
     let raw = if public && plan.dedup.is_none() { raw } else { None };
-    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), raw, |id, m| if public { Ok(true) } else { can_read(db, c, id, m, private_key) }, render)
+    // a public record is still checked to be one (level 00 of this collection, not a subscription record): cheap,
+    // and true of every record the level-00 range holds
+    let allow = |id: &str, m: &Meta| {
+        if public {
+            Ok(m.level == "00" && m.collection == coll && !m.sub.is_subscription_record)
+        } else {
+            can_read(db, c, id, m, private_key)
+        }
+    };
+    run(db, &bases, &plan, f.ascending, f.limit, f.start_key.as_deref(), raw, allow, render)
 }
 
 /// Scans the ranges under every base key (a scope, or a refby range), merges them in order, and
@@ -648,7 +662,10 @@ fn run<T>(
         let n = cand.len();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_unstable_by(|&a, &b| cand[a].1.as_bytes().cmp(cand[b].1.as_bytes()));
-        let got = store.db.batched_multi_get_cf(store.cf(CF_REC), order.iter().map(|&k| cand[k].1.as_bytes()), true);
+        // under the same snapshot as the index walk, so each body is the one its index key was written with
+        let mut ro = ReadOptions::default();
+        ro.set_snapshot(&snap);
+        let got = store.db.batched_multi_get_cf_opt(store.cf(CF_REC), order.iter().map(|&k| cand[k].1.as_bytes()), true, &ro);
         let mut bodies: Vec<_> = (0..n).map(|_| None).collect();
         for (k, b) in order.into_iter().zip(got) {
             bodies[k] = Some(b);

@@ -167,8 +167,9 @@ fn request(srv: &Arc<Server>, line: &str, session: &mut Option<Session>, ip: &st
         return Ok(serde_json::to_vec(&v).unwrap());
     }
 
-    // a query for public records needs no session, signed in or not: nothing is looked up or checked
-    if method == "getRecords" && query::is_public_query(&body) {
+    // a query for public records on a connection that has not signed in needs no session: nothing is looked up or
+    // checked. Once signed in, it is checked as that caller like any query.
+    if method == "getRecords" && session.is_none() && query::is_public_query(&body) {
         let coll = collection_of(&body);
         let res = query::get_records_public_bytes(db, &body);
         log_line("-", &method, &coll, started.elapsed().as_millis(), res.as_ref().err().map(|e| e.code));
