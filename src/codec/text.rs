@@ -2,6 +2,10 @@ use crate::error::ApiError;
 use unicode_normalization::UnicodeNormalization;
 
 pub fn nfc(s: &str) -> String {
+    // ASCII text is already in NFC (normalization changes only non-ASCII characters)
+    if s.is_ascii() {
+        return s.to_string();
+    }
     s.nfc().collect()
 }
 

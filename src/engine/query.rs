@@ -258,23 +258,25 @@ pub fn is_public_query(body: &Value) -> bool {
 /// A public query (`is_public_query`), answered with no session and no access check: it reads only the level-00
 /// range of the collection, where every record may be read by anyone. Written as JSON text like get_records_bytes.
 pub fn get_records_public_bytes(db: &Db, body: &Value) -> ApiResult<Vec<u8>> {
-    let (list, cursor, end) = get_records_with(db, &Caller::public(), body, true, &mut |id, m, data| {
-        let mut out = Vec::with_capacity(1024 + data.len());
-        super::json::write_record_json(&mut out, id, m, data);
-        out
+    records_bytes(db, &Caller::public(), body, true)
+}
+
+/// getRecords as JSON text: every record written straight into one buffer, then the page around them.
+fn records_bytes(db: &Db, c: &Caller, body: &Value, public: bool) -> ApiResult<Vec<u8>> {
+    let mut items: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let (_, cursor, end) = get_records_with(db, c, body, public, &mut |id, m, data| {
+        if !items.is_empty() {
+            items.push(b',');
+        }
+        super::json::write_record_json(&mut items, id, m, data);
     })?;
-    Ok(super::json::page_bytes(list, cursor, end))
+    Ok(super::json::page_bytes_joined(&items, cursor, end))
 }
 
 /// getRecords, answered as JSON text (the HTTP API): the same answer as `get_records`, written straight
 /// from the stored records without building a JSON tree.
 pub fn get_records_bytes(db: &Db, c: &Caller, body: &Value) -> ApiResult<Vec<u8>> {
-    let (list, cursor, end) = get_records_with(db, c, body, false, &mut |id, m, data| {
-        let mut out = Vec::with_capacity(1024 + data.len());
-        super::json::write_record_json(&mut out, id, m, data);
-        out
-    })?;
-    Ok(super::json::page_bytes(list, cursor, end))
+    records_bytes(db, c, body, false)
 }
 
 type Page<T> = (Vec<T>, Option<Vec<u8>>, bool);
@@ -619,10 +621,17 @@ fn run<T>(
         if cand.is_empty() {
             return Ok((out, last, true));
         }
-        // the bodies, read in one batch and used in place (pinned), not copied
-        let bodies = store.db.batched_multi_get_cf(store.cf(CF_REC), cand.iter().map(|(_, id)| id.as_bytes()), false);
+        // the bodies, read in one batch and used in place (pinned), not copied. The ids go in sorted, so RocksDB
+        // needs no sort of its own; the answers come back in that order and are put back in index order.
         let n = cand.len();
-        for (i, ((suffix, id), b)) in cand.into_iter().zip(bodies).enumerate() {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&a, &b| cand[a].1.as_bytes().cmp(cand[b].1.as_bytes()));
+        let got = store.db.batched_multi_get_cf(store.cf(CF_REC), order.iter().map(|&k| cand[k].1.as_bytes()), true);
+        let mut bodies: Vec<_> = (0..n).map(|_| None).collect();
+        for (k, b) in order.into_iter().zip(got) {
+            bodies[k] = Some(b);
+        }
+        for (i, ((suffix, id), b)) in cand.into_iter().zip(bodies.into_iter().map(|b| b.expect("every id was read"))).enumerate() {
             let Some(bytes) = b? else { continue };
             let Some((m, data)) = body::decode(&bytes) else { continue };
             if let Some(kind) = plan.dedup {
